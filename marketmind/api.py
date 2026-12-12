@@ -2,21 +2,25 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import sqlite3
 import threading
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from marketmind.config import Settings
 from marketmind.db import DATA_SOURCE, Database
-from marketmind.providers.base import ProviderError
+from marketmind.providers.base import ProviderError, ProviderHTTPError
+from marketmind.providers.ipoguru import IPOGuruProvider
 from marketmind.services.ingestion import (
     AutomaticUpdater,
     SyncService,
     build_provider,
 )
+from marketmind.services.analysis import AnalysisService
+from marketmind.services.ipos import IPO_SOURCE, IPOSyncService
 from marketmind.services.monitoring import MarketMonitor
 
 
@@ -83,27 +87,52 @@ class MarketMindApplication:
         self.database = Database(settings.database_path)
         self.database.initialize()
         self.provider = build_provider(self.database, settings)
+        self.ipo_provider = (
+            IPOGuruProvider(
+                settings.ipoguru_api_key,
+                before_request=lambda cost: self.database.reserve_provider_call(
+                    IPO_SOURCE, cost, settings.ipoguru_daily_request_budget
+                ),
+            )
+            if settings.ipoguru_api_key
+            else None
+        )
         self.sync_service = SyncService(self.database, self.provider, settings)
         self.monitor = MarketMonitor(self.database)
-        self.updater = AutomaticUpdater(self.sync_service, settings)
+        self.analysis = AnalysisService(self.database)
+        self.ipo_sync_service = IPOSyncService(
+            self.database, self.ipo_provider
+        )
+        self.updater = AutomaticUpdater(
+            self.sync_service, settings, self.ipo_sync_service
+        )
         self.sync_tasks = SyncTaskManager(self.sync_service)
 
     def status(self) -> dict[str, Any]:
         usage = self.database.get_provider_usage(DATA_SOURCE)
+        ipo_usage = self.database.get_provider_usage(IPO_SOURCE)
         return {
             "service": "MarketMind AI",
             "provider": DATA_SOURCE,
             "provider_configured": self.provider is not None,
             "provider_token_present": self.settings.eodhd_api_token is not None,
             "daily_api_credit_usage": usage,
+            "ipo_provider": IPO_SOURCE,
+            "ipo_provider_configured": self.ipo_provider is not None,
+            "ipo_daily_request_usage": ipo_usage,
+            "ipo_sync_status": self.database.get_global_dataset_status(
+                IPO_SOURCE, "calendar"
+            ),
             "auto_update_enabled": self.settings.auto_update,
             "update_interval_hours": self.settings.update_interval_hours,
             "max_symbols_per_cycle": self.settings.max_symbols_per_cycle,
             "configured_exchanges": list(self.settings.exchanges),
+            "configured_benchmarks": dict(self.settings.benchmark_symbols),
             "source_limitations": [
                 "Market and fundamentals coverage depends on the selected EODHD plan.",
                 "Provider values are not guaranteed real-time or error-free.",
                 "Review EODHD terms and secure display/redistribution rights before sharing this app or its data.",
+                "IPO Guru data requires a visible attribution link; current GMP is unofficial and category subscription/history requires a plan with those API scopes.",
             ],
         }
 
@@ -120,6 +149,18 @@ class MarketMindApplication:
                 raise APIError(400, f"{name} must be an integer.") from exc
             return min(max(value, 1), maximum)
 
+        def number(name: str) -> float:
+            raw_value = one(name)
+            if raw_value is None:
+                raise APIError(400, f"{name} is required.")
+            try:
+                value = float(raw_value)
+            except ValueError as exc:
+                raise APIError(400, f"{name} must be a number.") from exc
+            if not math.isfinite(value):
+                raise APIError(400, f"{name} must be finite.")
+            return value
+
         if path == "/api/health":
             return {"ok": True, "service": "MarketMind AI"}
         if path == "/api/status":
@@ -130,6 +171,25 @@ class MarketMindApplication:
             return {"task": self.sync_tasks.get_state()}
         if path == "/api/sync-runs":
             return {"runs": self.database.get_sync_runs(integer("limit", 20, 100))}
+        if path == "/api/ipos":
+            return {
+                "source": IPO_SOURCE,
+                "ipos": self.database.get_ipos(
+                    source=IPO_SOURCE,
+                    status=one("status"),
+                    search=one("search", "") or "",
+                    limit=integer("limit", 250, 2000),
+                ),
+                "source_configured": self.ipo_provider is not None,
+                "sync_status": self.database.get_global_dataset_status(
+                    IPO_SOURCE, "calendar"
+                ),
+                "attribution_url": "https://www.ipoguru.in/",
+                "limitations": [
+                    "IPO Guru's current GMP is an unofficial grey-market indication, not exchange pricing or a forecast.",
+                    "Category subscription and historical data require an API plan with the corresponding scopes; unavailable plan scopes are not inferred.",
+                ],
+            }
 
         exchange = (one("exchange", self.settings.exchanges[0]) or "").upper()
         if exchange not in self.settings.exchanges:
@@ -161,6 +221,10 @@ class MarketMindApplication:
             }
         if path == "/api/sectors":
             return {"sectors": self.database.get_sectors(exchange)}
+        if path == "/api/analysis/universe":
+            return self.analysis.analyze_universe(
+                exchange, integer("price_limit", 260, 5000)
+            )
         if path == "/api/announcements":
             return {
                 "announcements": self.database.get_announcements(
@@ -171,6 +235,65 @@ class MarketMindApplication:
             }
 
         parts = path.strip("/").split("/")
+        if len(parts) == 3 and parts[:2] == ["api", "ipos"]:
+            ipo = self.database.get_ipo(IPO_SOURCE, unquote(parts[2]))
+            if ipo is None:
+                raise APIError(404, "IPO was not found in the stored calendar.")
+            return ipo
+        if (
+            len(parts) == 4
+            and parts[:2] == ["api", "ipos"]
+            and parts[3] in {"gmp-history", "subscription"}
+        ):
+            slug = unquote(parts[2])
+            if self.database.get_ipo(IPO_SOURCE, slug) is None:
+                raise APIError(404, "IPO was not found in the stored calendar.")
+            metric_type = "gmp" if parts[3] == "gmp-history" else "subscription"
+            return {
+                "source": IPO_SOURCE,
+                "slug": slug,
+                "history": self.database.get_ipo_metric_history(
+                    IPO_SOURCE, slug, metric_type
+                ),
+            }
+        if (
+            len(parts) == 4
+            and parts[:2] == ["api", "ipos"]
+            and parts[3] == "subscription-history"
+        ):
+            slug = unquote(parts[2])
+            if self.database.get_ipo(IPO_SOURCE, slug) is None:
+                raise APIError(404, "IPO was not found in the stored calendar.")
+            return {
+                "source": IPO_SOURCE,
+                "slug": slug,
+                "history": self.database.get_ipo_metric_history(
+                    IPO_SOURCE, slug, "subscription"
+                ),
+            }
+        if len(parts) == 4 and parts[:2] == ["api", "sectors"] and parts[3] == "analysis":
+            sector = unquote(parts[2])
+            if not sector.strip():
+                raise APIError(400, "A sector name is required.")
+            return self.analysis.analyze_sector(exchange, sector)
+        if path == "/api/compare":
+            raw_symbols = one("symbols", "") or ""
+            symbols = list(
+                dict.fromkeys(
+                    symbol.strip().upper()
+                    for symbol in raw_symbols.split(",")
+                    if symbol.strip()
+                )
+            )
+            if not symbols or len(symbols) > 5:
+                raise APIError(400, "Provide between 1 and 5 comma-separated symbols.")
+            comparisons = self.analysis.analyze_companies(exchange, symbols)
+            for symbol, result in zip(symbols, comparisons):
+                if result is None:
+                    raise APIError(
+                        404, f"Company {symbol} was not found on {exchange}."
+                    )
+            return {"exchange": exchange, "comparisons": comparisons}
         if len(parts) >= 3 and parts[:2] == ["api", "companies"]:
             symbol = parts[2].upper()
             if self.database.get_company(exchange, symbol) is None:
@@ -189,6 +312,41 @@ class MarketMindApplication:
                         exchange, symbol, integer("limit", 500, 5000)
                     )
                 }
+            if len(parts) == 4 and parts[3] == "analysis":
+                timeframe = one("timeframe", "daily") or "daily"
+                if timeframe not in {"daily", "weekly", "monthly"}:
+                    raise APIError(
+                        400, "timeframe must be 'daily', 'weekly', or 'monthly'."
+                    )
+                assumption_keys = {
+                    "annual_fcf_growth": "annual_fcf_growth",
+                    "discount_rate": "discount_rate",
+                    "terminal_growth_rate": "terminal_growth_rate",
+                    "projection_years": "projection_years",
+                }
+                supplied = [one(key) is not None for key in assumption_keys]
+                dcf_assumptions = None
+                if any(supplied):
+                    if not all(supplied):
+                        raise APIError(
+                            400,
+                            "DCF requires annual_fcf_growth, discount_rate, "
+                            "terminal_growth_rate, and projection_years.",
+                        )
+                    dcf_assumptions = {
+                        key: number(key) for key in assumption_keys
+                    }
+                try:
+                    result = self.analysis.analyze_company(
+                        exchange, symbol, timeframe, dcf_assumptions
+                    )
+                except ValueError as exc:
+                    raise APIError(400, str(exc)) from exc
+                if result is None:
+                    raise APIError(
+                        404, f"Company {symbol} was not found on {exchange}."
+                    )
+                return result
             if len(parts) == 4 and parts[3] == "fundamentals":
                 return {
                     "fundamentals": self.database.get_fundamentals(exchange, symbol),
@@ -219,7 +377,51 @@ class MarketMindApplication:
 
     def route_post(self, path: str, body: dict[str, Any], client_ip: str) -> Any:
         if client_ip not in {"127.0.0.1", "::1"}:
-            raise APIError(403, "Manual sync is restricted to localhost.")
+            raise APIError(403, "Manual data refresh is restricted to localhost.")
+        if path == "/api/ipos/sync":
+            if self.ipo_provider is None:
+                raise APIError(
+                    503,
+                    "IPO Guru is not configured. Set IPOGURU_API_KEY in the project .env file.",
+                )
+            try:
+                return self.ipo_sync_service.sync(force=True)
+            except ProviderHTTPError as exc:
+                raise APIError(exc.status_code, str(exc)) from exc
+            except ProviderError as exc:
+                raise APIError(502, str(exc)) from exc
+        parts = path.strip("/").split("/")
+        if (
+            len(parts) == 5
+            and parts[:2] == ["api", "ipos"]
+            and parts[4] == "refresh"
+            and parts[3] in {
+                "details",
+                "gmp-history",
+                "subscription",
+                "subscription-history",
+            }
+        ):
+            if self.ipo_provider is None:
+                raise APIError(
+                    503,
+                    "IPO Guru is not configured. Set IPOGURU_API_KEY in the project .env file.",
+                )
+            slug = unquote(parts[2])
+            try:
+                if parts[3] == "details":
+                    return self.ipo_sync_service.refresh_details(slug)
+                if parts[3] == "gmp-history":
+                    return self.ipo_sync_service.refresh_gmp_history(slug)
+                if parts[3] == "subscription":
+                    return self.ipo_sync_service.refresh_subscription(slug)
+                return self.ipo_sync_service.refresh_subscription_history(slug)
+            except ValueError as exc:
+                raise APIError(404, str(exc)) from exc
+            except ProviderHTTPError as exc:
+                raise APIError(exc.status_code, str(exc)) from exc
+            except ProviderError as exc:
+                raise APIError(502, str(exc)) from exc
         if path != "/api/sync":
             raise APIError(404, "API route not found.")
         exchange = str(body.get("exchange") or self.settings.exchanges[0]).upper()
@@ -277,7 +479,7 @@ def create_server(
             except (ValueError, json.JSONDecodeError) as exc:
                 self._send_json(400, {"error": f"Invalid request: {exc}"})
                 return
-            self._send_json(202, payload)
+            self._send_json(202 if parsed.path == "/api/sync" else 200, payload)
 
         def log_message(self, format: str, *args: Any) -> None:
             LOGGER.info("%s - %s", self.address_string(), format % args)

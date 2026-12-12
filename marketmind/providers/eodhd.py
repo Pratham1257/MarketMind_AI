@@ -278,6 +278,38 @@ class EODHDProvider:
             )
         return rows
 
+    def get_earnings(
+        self, symbol: str, exchange: str, start_date: str, end_date: str
+    ) -> list[dict[str, Any]]:
+        ticker = quote(f"{symbol.upper()}.{exchange.upper()}", safe=".")
+        payload = self._request_json(
+            "calendar/earnings",
+            {
+                "symbols": ticker,
+                "from": start_date,
+                "to": end_date,
+            },
+        )
+        if isinstance(payload, dict):
+            payload = payload.get("earnings")
+        rows = self._list(payload, "earnings calendar")
+        fetched_at = utc_now()
+        return [
+            {
+                "report_date": row.get("report_date"),
+                "date": row.get("date"),
+                "before_after_market": row.get("before_after_market"),
+                "currency": row.get("currency"),
+                "actual": row.get("actual"),
+                "estimate": row.get("estimate"),
+                "difference": row.get("difference"),
+                "percent": row.get("percent"),
+                "source": self.name,
+                "fetched_at": fetched_at,
+            }
+            for row in rows
+        ]
+
 
 def default_news_start(days: int = 30) -> str:
     return (datetime.now(timezone.utc).date() - timedelta(days=days)).isoformat()

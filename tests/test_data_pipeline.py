@@ -3,6 +3,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 import sqlite3
+from dataclasses import replace
 from pathlib import Path
 
 from marketmind.config import Settings
@@ -95,6 +96,19 @@ class FixtureProvider:
             }
         ]
 
+    def get_earnings(
+        self, symbol: str, exchange: str, start_date: str, end_date: str
+    ) -> list[dict]:
+        return [
+            {
+                "report_date": "2025-01-03",
+                "date": "2024-12-31",
+                "before_after_market": "AfterMarket",
+                "actual": 2.1,
+                "estimate": 2.0,
+            }
+        ]
+
 
 class DataPipelineTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -131,6 +145,18 @@ class DataPipelineTests(unittest.TestCase):
         self.assertAlmostEqual(company["change_pct"], 10.0)
         self.assertEqual(len(self.database.get_statements("NSE", "TEST")), 1)
         self.assertEqual(len(self.database.get_announcements("NSE", "TEST")), 1)
+        earnings = self.database.get_earnings_events("NSE", "TEST")
+        self.assertEqual(len(earnings), 1)
+        self.assertEqual(earnings[0]["actual"], 2.1)
+        universe_inputs = self.database.get_analysis_universe_inputs("NSE")
+        self.assertEqual(len(universe_inputs), 1)
+        self.assertEqual(len(universe_inputs[0]["prices"]), 2)
+        self.assertEqual(len(universe_inputs[0]["fundamentals"]), 1)
+        sector_inputs = self.database.get_sector_fundamental_inputs(
+            "NSE", "Technology"
+        )
+        self.assertEqual(len(sector_inputs), 1)
+        self.assertEqual(len(sector_inputs[0]["statements"]), 1)
         self.assertEqual(
             self.database.get_due_symbols("NSE", 5, REFRESH_INTERVALS_DAYS), []
         )
@@ -183,6 +209,25 @@ class DataPipelineTests(unittest.TestCase):
         self.assertEqual(
             [row["symbol"] for row in self.database.get_companies("NSE")],
             ["A"],
+        )
+
+    def test_configured_market_index_history_is_persisted_separately(self) -> None:
+        settings = replace(
+            self.settings,
+            benchmark_symbols=(("NSE", "NIFTY.INDX"),),
+        )
+        service = SyncService(self.database, FixtureProvider(), settings)
+
+        result = service.run_exchange("NSE", "all")
+        benchmark = self.database.get_market_benchmark("NSE")
+
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(benchmark["ticker"], "NIFTY.INDX")
+        self.assertEqual(benchmark["prices"][-1]["trading_date"], "2025-01-03")
+        self.assertIsNotNone(
+            self.database.get_global_dataset_status(
+                "EOD Historical Data (EODHD)", "benchmark:NSE"
+            )
         )
 
     def test_api_call_credit_budget_charges_each_endpoint_cost(self) -> None:

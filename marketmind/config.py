@@ -34,6 +34,9 @@ class Settings:
     update_interval_hours: int
     max_symbols_per_cycle: int
     daily_api_credit_budget: int
+    ipoguru_api_key: str | None = None
+    ipoguru_daily_request_budget: int = 10
+    benchmark_symbols: tuple[tuple[str, str], ...] = ()
 
     @classmethod
     def from_env(cls, project_root: Path = PROJECT_ROOT) -> "Settings":
@@ -46,8 +49,29 @@ class Settings:
             for item in os.getenv("MARKETMIND_EXCHANGES", "NSE").split(",")
             if item.strip()
         )
+        benchmarks = []
+        for item in os.getenv("MARKETMIND_BENCHMARK_SYMBOLS", "").split(","):
+            if not item.strip():
+                continue
+            if "=" not in item:
+                raise ValueError(
+                    "MARKETMIND_BENCHMARK_SYMBOLS entries must use EXCHANGE=TICKER.INDX."
+                )
+            exchange_code, ticker = (
+                value.strip().upper() for value in item.split("=", 1)
+            )
+            if (
+                exchange_code not in exchanges
+                or not ticker.endswith(".INDX")
+                or not ticker.split(".", 1)[0]
+            ):
+                raise ValueError(
+                    "Each benchmark must map a configured exchange to an EODHD .INDX ticker."
+                )
+            benchmarks.append((exchange_code, ticker))
         token = os.getenv("EODHD_API_TOKEN", "").strip() or None
-        default_auto_update = token is not None
+        ipo_key = os.getenv("IPOGURU_API_KEY", "").strip() or None
+        default_auto_update = token is not None or ipo_key is not None
         raw_auto_update = os.getenv("MARKETMIND_AUTO_UPDATE")
         auto_update = (
             raw_auto_update.strip().lower() in {"1", "true", "yes", "on"}
@@ -62,7 +86,7 @@ class Settings:
             exchanges=exchanges or ("NSE",),
             api_host=os.getenv("MARKETMIND_API_HOST", "127.0.0.1"),
             api_port=int(os.getenv("MARKETMIND_API_PORT", "8000")),
-            auto_update=auto_update and token is not None,
+            auto_update=auto_update and (token is not None or ipo_key is not None),
             update_interval_hours=max(
                 1, int(os.getenv("MARKETMIND_UPDATE_INTERVAL_HOURS", "24"))
             ),
@@ -74,8 +98,13 @@ class Settings:
                 int(
                     os.getenv(
                         "EODHD_DAILY_API_CREDIT_BUDGET",
-                        os.getenv("EODHD_DAILY_API_CALL_BUDGET", "18"),
+                        os.getenv("EODHD_DAILY_API_CALL_BUDGET", "19"),
                     )
                 ),
             ),
+            ipoguru_api_key=ipo_key,
+            ipoguru_daily_request_budget=max(
+                1, int(os.getenv("IPOGURU_DAILY_REQUEST_BUDGET", "10"))
+            ),
+            benchmark_symbols=tuple(benchmarks),
         )

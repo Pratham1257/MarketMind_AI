@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 import threading
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, timedelta
 from typing import Any
 
 from marketmind.config import Settings
@@ -14,6 +14,7 @@ from marketmind.providers.base import (
     ProviderHTTPError,
 )
 from marketmind.providers.eodhd import EODHDProvider, default_news_start
+from marketmind.services.ipos import IPOSyncService
 
 
 LOGGER = logging.getLogger(__name__)
@@ -21,6 +22,7 @@ REFRESH_INTERVALS_DAYS = {
     "prices": 1,
     "fundamentals": 7,
     "announcements": 1,
+    "earnings": 30,
 }
 
 
@@ -99,10 +101,58 @@ class SyncService:
                 "errors": [],
             }
 
-        limit = max_symbols or self.settings.max_symbols_per_cycle
-        candidates = self.database.get_due_symbols(exchange, limit, REFRESH_INTERVALS_DAYS)
-        completed_symbols = 0
         stop_cycle = False
+        benchmark = dict(self.settings.benchmark_symbols).get(exchange)
+        if benchmark and self.database.global_dataset_due(
+            DATA_SOURCE, f"benchmark:{exchange}", interval_days=1
+        ):
+            symbol, benchmark_exchange = benchmark.rsplit(".", 1)
+            latest = self.database.latest_benchmark_date(exchange, benchmark)
+            start_date = (
+                (date.fromisoformat(latest) - timedelta(days=7)).isoformat()
+                if latest
+                else (date.today() - timedelta(days=365 * 5)).isoformat()
+            )
+            try:
+                benchmark_rows = provider.get_history(
+                    symbol, benchmark_exchange, start_date
+                )
+                saved, rejected = self.database.upsert_benchmark_prices(
+                    exchange, benchmark, benchmark_rows
+                )
+                rows_saved += saved
+                rows_rejected += rejected
+                self.database.mark_global_dataset_checked(
+                    DATA_SOURCE, f"benchmark:{exchange}"
+                )
+            except ProviderBudgetExceeded as exc:
+                stop_cycle = True
+                errors.append(f"{benchmark} benchmark: {exc}")
+                self.database.mark_global_dataset_checked(
+                    DATA_SOURCE, f"benchmark:{exchange}", "failed", str(exc)[:500]
+                )
+            except ProviderHTTPError as exc:
+                message = f"{benchmark} benchmark: {exc}"
+                errors.append(message)
+                self.database.mark_global_dataset_checked(
+                    DATA_SOURCE, f"benchmark:{exchange}", "failed", str(exc)[:500]
+                )
+                stop_cycle = exc.status_code in {401, 403, 429}
+            except (ProviderError, sqlite3.Error, OSError, ValueError) as exc:
+                errors.append(f"{benchmark} benchmark: {exc}")
+                self.database.mark_global_dataset_checked(
+                    DATA_SOURCE, f"benchmark:{exchange}", "failed", str(exc)[:500]
+                )
+
+        limit = max_symbols or self.settings.max_symbols_per_cycle
+        candidates = (
+            []
+            if stop_cycle
+            else self.database.get_due_symbols(
+                exchange, limit, REFRESH_INTERVALS_DAYS
+            )
+        )
+        completed_symbols = 0
         for symbol in candidates:
             due_datasets = self.database.get_due_datasets(
                 exchange, symbol, REFRESH_INTERVALS_DAYS
@@ -139,6 +189,17 @@ class SyncService:
                         )
                         rows_saved += self.database.upsert_announcements(
                             exchange, symbol, news_rows
+                        )
+                    elif dataset == "earnings":
+                        today = date.today()
+                        earnings_rows = provider.get_earnings(
+                            symbol,
+                            exchange,
+                            (today - timedelta(days=365 * 5)).isoformat(),
+                            (today + timedelta(days=180)).isoformat(),
+                        )
+                        rows_saved += self.database.upsert_earnings_events(
+                            exchange, symbol, earnings_rows
                         )
                     self.database.mark_dataset_checked(exchange, symbol, dataset)
                 except ProviderBudgetExceeded as exc:
@@ -208,9 +269,15 @@ class SyncService:
 
 
 class AutomaticUpdater:
-    def __init__(self, service: SyncService, settings: Settings):
+    def __init__(
+        self,
+        service: SyncService,
+        settings: Settings,
+        ipo_service: IPOSyncService | None = None,
+    ):
         self.service = service
         self.settings = settings
+        self.ipo_service = ipo_service
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -234,8 +301,14 @@ class AutomaticUpdater:
             return
         while not self._stop.is_set():
             try:
-                self.service.run_cycle()
-            except (OSError, sqlite3.Error) as exc:
+                if self.service.provider is not None:
+                    self.service.run_cycle()
+                if (
+                    self.ipo_service is not None
+                    and self.ipo_service.provider is not None
+                ):
+                    self.ipo_service.sync()
+            except (ProviderError, OSError, sqlite3.Error) as exc:
                 LOGGER.exception("Automatic market data update failed: %s", exc)
             interval = self.settings.update_interval_hours * 60 * 60
             if self._stop.wait(interval):

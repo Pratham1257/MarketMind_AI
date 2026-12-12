@@ -33,3 +33,7 @@ class FinancialDataProvider(Protocol):
     def get_news(
         self, symbol: str, exchange: str, start_date: str
     ) -> list[dict[str, Any]]: ...
+
+    def get_earnings(
+        self, symbol: str, exchange: str, start_date: str, end_date: str
+    ) -> list[dict[str, Any]]: ...

@@ -75,6 +75,22 @@ class ProviderFixtureHandler(BaseHTTPRequestHandler):
                     "source": "Example publisher",
                 }
             ],
+            "/api/calendar/earnings": {
+                "type": "Earnings",
+                "earnings": [
+                    {
+                        "code": "ABC.NSE",
+                        "report_date": "2025-01-02",
+                        "date": "2024-12-31",
+                        "before_after_market": "AfterMarket",
+                        "currency": "INR",
+                        "actual": 2.1,
+                        "estimate": 2.0,
+                        "difference": 0.1,
+                        "percent": 5,
+                    }
+                ],
+            },
         }
         body = json.dumps(responses.get(parsed.path, {"error": "not found"})).encode()
         self.send_response(200)
@@ -112,6 +128,9 @@ class EODHDProviderTests(unittest.TestCase):
         prices = self.provider.get_history("ABC", "NSE", "2020-01-01")
         fundamentals, statements = self.provider.get_fundamentals("ABC", "NSE")
         news = self.provider.get_news("ABC", "NSE", "2025-01-01")
+        earnings = self.provider.get_earnings(
+            "ABC", "NSE", "2020-01-01", "2025-07-01"
+        )
 
         self.assertEqual(companies[0]["symbol"], "ABC")
         self.assertEqual(companies[0]["country"], "India")
@@ -122,8 +141,9 @@ class EODHDProviderTests(unittest.TestCase):
         self.assertEqual(statements[0]["period_type"], "annual")
         self.assertEqual(news[0]["title"], "Company publishes results")
         self.assertEqual(len(news[0]["id"]), 64)
-        self.assertEqual(len(ProviderFixtureHandler.calls), 4)
-        self.assertEqual(self.api_costs, [1, 1, 10, 5])
+        self.assertEqual(earnings[0]["actual"], 2.1)
+        self.assertEqual(len(ProviderFixtureHandler.calls), 5)
+        self.assertEqual(self.api_costs, [1, 1, 10, 5, 1])
         for _, query in ProviderFixtureHandler.calls:
             self.assertEqual(query["api_token"], ["unit-test-token"])
             self.assertEqual(query["fmt"], ["json"])

@@ -91,10 +91,47 @@ class APIAndDashboardTests(unittest.TestCase):
         self.assertEqual(response.exception.code, 400)
         response.exception.close()
 
+    def test_analysis_endpoints_return_transparent_company_and_universe_data(self) -> None:
+        company = self.get("/api/companies/TEST/analysis?exchange=NSE&timeframe=weekly")
+        universe = self.get("/api/analysis/universe?exchange=NSE&price_limit=260")
+        sector = self.get("/api/sectors/Technology/analysis?exchange=NSE")
+
+        self.assertEqual(company["company"]["symbol"], "TEST")
+        self.assertIn("historical_performance", company["analysis"])
+        self.assertEqual(universe["coverage"]["supported_companies"], 1)
+        self.assertEqual(universe["companies"][0]["symbol"], "TEST")
+        self.assertEqual(sector["company_count"], 1)
+
+    def test_analysis_rejects_invalid_dcf_projection_years(self) -> None:
+        with self.assertRaises(HTTPError) as response:
+            urlopen(
+                f"{self.base_url}/api/companies/TEST/analysis?exchange=NSE"
+                "&annual_fcf_growth=0.1&discount_rate=0.1"
+                "&terminal_growth_rate=0.02&projection_years=2.5"
+            )
+        self.assertEqual(response.exception.code, 400)
+        response.exception.close()
+
     def test_manual_sync_requires_provider_configuration(self) -> None:
         request = Request(
             f"{self.base_url}/api/sync",
             data=b'{"exchange":"NSE","scope":"all"}',
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with self.assertRaises(HTTPError) as response:
+            urlopen(request, timeout=5)
+        self.assertEqual(response.exception.code, 503)
+        response.exception.close()
+
+    def test_ipo_api_reports_optional_provider_and_restricts_refresh(self) -> None:
+        payload = self.get("/api/ipos")
+        self.assertEqual(payload["source"], "IPO Guru")
+        self.assertFalse(payload["source_configured"])
+        self.assertEqual(payload["attribution_url"], "https://www.ipoguru.in/")
+        request = Request(
+            f"{self.base_url}/api/ipos/sync",
+            data=b"{}",
             headers={"Content-Type": "application/json"},
             method="POST",
         )
@@ -139,6 +176,33 @@ class APIAndDashboardTests(unittest.TestCase):
         self.assertFalse(app_test.exception)
         self.assertTrue(app_test.echarts_chart)
         self.assertEqual(app_test.selectbox[0].value, "TEST - Test Company")
+
+    def test_streamlit_part_two_sections_render_without_provider_data(self) -> None:
+        original_url = os.environ.get("MARKETMIND_API_URL")
+        os.environ["MARKETMIND_API_URL"] = self.base_url
+        try:
+            app_test = AppTest.from_file(
+                str(PROJECT_ROOT / "streamlit_app.py"), default_timeout=45
+            ).run()
+            app_test.segmented_control(key="dashboard_section").set_value(
+                "Stock & IPO analysis"
+            ).run()
+            app_test.selectbox[0].set_value("Company analysis").run()
+            app_test.text_input[0].set_value("TEST")
+            app_test.form_submit_button[0].click().run()
+            self.assertFalse(app_test.exception)
+            self.assertTrue(app_test.echarts_chart)
+            app_test.segmented_control(key="dashboard_section").set_value(
+                "IPO intelligence"
+            ).run()
+        finally:
+            if original_url is None:
+                os.environ.pop("MARKETMIND_API_URL", None)
+            else:
+                os.environ["MARKETMIND_API_URL"] = original_url
+
+        self.assertFalse(app_test.exception)
+        self.assertTrue(any("IPO Guru" in item.value for item in app_test.markdown))
 
 
 if __name__ == "__main__":

@@ -4,7 +4,7 @@ import json
 import os
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
 import pandas as pd
@@ -541,16 +541,587 @@ def render_news(api_url: str, exchange: str) -> None:
     )
 
 
+def render_analysis_result(result: dict[str, Any]) -> None:
+    company = result["company"]
+    analysis = result["analysis"]
+    st.subheader(f"{company['name']} ({company['symbol']})")
+    st.caption(
+        "Historical analysis only. Pattern candidates, relative valuation, and "
+        "event reactions are not forecasts or investment recommendations."
+    )
+
+    fundamentals = analysis["fundamentals"]
+    technical = analysis["technical"]
+    history = analysis["historical_performance"]
+    metrics = fundamentals["metrics"]
+    metric_names = {
+        "revenue_yoy_pct": "Revenue YoY (%)",
+        "net_income_yoy_pct": "Net income YoY (%)",
+        "net_margin_pct": "Net margin (%)",
+        "operating_margin_pct": "Operating margin (%)",
+        "roe_pct": "ROE (%)",
+        "roce_pct": "ROCE (%)",
+        "debt_to_equity": "Debt / equity",
+        "free_cash_flow": "Free cash flow",
+        "assets_current_ratio": "Current ratio",
+    }
+    metric_frame = pd.DataFrame(
+        [
+            {"Metric": label, "Reported / calculated value": metrics.get(key)}
+            for key, label in metric_names.items()
+        ]
+    )
+    st.write(f"Fundamental condition: **{fundamentals['financial_condition']}**")
+    st.dataframe(
+        metric_frame,
+        hide_index=True,
+        alt=f"Reported financial ratios and comparable-period growth metrics for {company['name']}",
+    )
+    if fundamentals["risk_flags"]:
+        st.warning("Financial risk observations are descriptive, not a rating.")
+        for flag in fundamentals["risk_flags"]:
+            st.write(f"- {flag}")
+
+    st.write(
+        f"Technical trend: **{technical.get('trend', 'unavailable')}** "
+        f"(as of {technical.get('latest_date') or 'no stored date'}; "
+        f"{technical.get('timeframe', 'daily')} bars)"
+    )
+    if technical.get("series"):
+        technical_frame = pd.DataFrame(technical["series"])
+        technical_frame["Date"] = pd.to_datetime(technical_frame.pop("date"))
+        columns = {
+            "close": "Close",
+            "sma20": "SMA 20",
+            "sma50": "SMA 50",
+            "sma200": "SMA 200",
+        }
+        chart_frame = technical_frame[["Date", *columns]].rename(columns=columns)
+        chart_series = [
+            {
+                "type": "line",
+                "name": label,
+                "encode": {"x": "Date", "y": label},
+                "showSymbol": False,
+            }
+            for label in columns.values()
+        ]
+        st.echarts_chart(
+            {
+                "dataset": {"source": chart_frame},
+                "tooltip": {"trigger": "axis"},
+                "legend": {"type": "scroll"},
+                "xAxis": {"type": "time"},
+                "yAxis": {"type": "value", "scale": True},
+                "dataZoom": [{"type": "inside"}, {"type": "slider"}],
+                "series": chart_series,
+            },
+            height=360,
+            alt=f"Historical adjusted close with moving averages for {company['name']}",
+        )
+        latest_indicators = technical["indicators"]
+        indicator_rows = []
+        for key, value in latest_indicators.items():
+            if key == "vwap_availability":
+                st.caption(f"VWAP: {value}")
+            elif value is not None:
+                indicator_rows.append({"Indicator": key, "Latest value": value})
+        indicator_frame = pd.DataFrame(indicator_rows)
+        st.dataframe(
+            indicator_frame,
+            hide_index=True,
+            alt=f"Latest technical indicator values for {company['name']}",
+        )
+    else:
+        render_empty_data("Technical indicators are unavailable without valid stored OHLCV.")
+    for observation in technical.get("observations_text", []):
+        st.caption(observation)
+    if technical.get("levels"):
+        with st.expander("Support, resistance, and candidate price events"):
+            st.json(technical["levels"])
+
+    st.subheader("Historical performance")
+    if history["status"] != "available":
+        render_empty_data("Performance requires valid stored daily prices.")
+    else:
+        returns_frame = pd.DataFrame(
+            [
+                {"Window": key.replace("_", " ").title(), "Return (%)": value}
+                for key, value in history["returns_pct"].items()
+            ]
+        )
+        st.dataframe(
+            returns_frame,
+            hide_index=True,
+            alt=f"Historical total-return windows for {company['name']}",
+        )
+        st.caption(
+            f"Price basis: {history['price_basis']}. Maximum observed drawdown: "
+            f"{history['maximum_drawdown']['maximum_drawdown_pct']}%."
+        )
+        st.caption(
+            "Market index benchmark: "
+            f"{history['market_index_ticker'] or 'not configured'}."
+        )
+        st.json(history["benchmark_comparison"])
+        st.caption("Equal-weighted sector peer comparison")
+        st.json(history["sector_peer_comparison"])
+
+    patterns = analysis["patterns"]
+    pattern_rows = [
+        {"Pattern family": "Candlestick", **row}
+        for row in patterns["candlesticks"]
+    ] + [
+        {"Pattern family": "Chart structure", **row}
+        for row in patterns["chart_structures"]
+    ]
+    st.subheader("Candlestick and chart-pattern candidates")
+    if pattern_rows:
+        st.dataframe(
+            pd.DataFrame(pattern_rows),
+            hide_index=True,
+            alt=f"Rule-based candlestick and chart-structure candidates for {company['name']}",
+        )
+    else:
+        render_empty_data("No rule-based pattern candidates were detected in available history.")
+
+    valuation = analysis["valuation"]
+    st.subheader("Valuation context")
+    st.dataframe(
+        pd.DataFrame(
+            [
+                {
+                    "Multiple": key,
+                    "Company": row["subject_value"],
+                    "Sector peer median": row["sector_peer_median"],
+                    "Peer count": row["peer_count"],
+                    "Difference (%)": row["difference_from_peer_median_pct"],
+                }
+                for key, row in valuation["sector_peer_comparison"].items()
+            ]
+        ),
+        hide_index=True,
+        alt=f"Descriptive valuation multiple comparisons for {company['name']} and sector peers",
+    )
+    st.write("DCF scenario")
+    st.json(valuation["dcf_scenario"])
+    if valuation.get("historical_multiples"):
+        with st.expander("Stored valuation snapshots"):
+            st.dataframe(
+                pd.DataFrame(valuation["historical_multiples"]),
+                hide_index=True,
+                alt=f"Provider-stored historical valuation snapshots for {company['name']}",
+            )
+
+    st.subheader("News and earnings event reactions")
+    event_rows = analysis["event_reactions"]["events"]
+    if event_rows:
+        st.dataframe(
+            pd.DataFrame(event_rows),
+            hide_index=True,
+            alt=f"Descriptive price windows around provider-sourced news and earnings events for {company['name']}",
+        )
+    else:
+        render_empty_data("No event with a matching stored price window is available.")
+    with st.expander("Data provenance, methodology, and limitations"):
+        st.json(result["provenance"])
+        st.write("Fundamentals methodology")
+        st.write(fundamentals["methodology"])
+        st.write("Historical-performance limitations")
+        st.write(history["limitations"])
+        st.write("Pattern limitations")
+        st.write(patterns["limitations"])
+
+
+def render_stock_analysis(api_url: str, exchange: str) -> None:
+    st.caption(
+        "Part 2 analytical intelligence: descriptive calculations over provider "
+        "data, not trading signals, forecasts, or investment advice."
+    )
+    mode = st.selectbox(
+        "Analysis view",
+        [
+            "Whole-universe scan",
+            "Company analysis",
+            "Sector analysis",
+            "Compare companies",
+        ],
+    )
+
+    if mode == "Whole-universe scan":
+        price_limit = st.selectbox("Daily bars per company", [260, 500, 1000], index=0)
+        if st.button("Run whole-universe scan", icon=":material/search:"):
+            with st.spinner("Calculating screens from currently stored provider data..."):
+                try:
+                    result = get_json(
+                        api_url,
+                        "/api/analysis/universe",
+                        urlencode(
+                            {"exchange": exchange, "price_limit": price_limit}
+                        ),
+                    )
+                except DashboardAPIError as exc:
+                    st.error(str(exc), title="Could not run the universe analysis")
+                else:
+                    st.session_state[f"universe_analysis_{exchange}"] = result
+        result = st.session_state.get(f"universe_analysis_{exchange}")
+        if result:
+            coverage = result["coverage"]
+            with st.container(horizontal=True):
+                st.metric("Supported companies", coverage["supported_companies"], border=True)
+                st.metric("With price history", coverage["with_price_history"], border=True)
+                st.metric(
+                    "With reported fundamentals",
+                    coverage["with_fundamental_statements"],
+                    border=True,
+                )
+            st.caption("Screens are independent conditions; no aggregate score is calculated.")
+            screen = st.selectbox(
+                "Screen",
+                list(result["screens"]),
+                format_func=lambda value: value.replace("_", " ").title(),
+            )
+            rows = result["screens"][screen]
+            if rows:
+                st.dataframe(
+                    pd.DataFrame(rows),
+                    hide_index=True,
+                    alt=f"{screen.replace('_', ' ').title()} from the {exchange} supported company universe",
+                )
+            else:
+                render_empty_data("No matching records with the currently available data.")
+            with st.expander("Methodology and coverage limitations"):
+                st.write(result["methodology"])
+                st.write(result["limitations"])
+        else:
+            render_empty_data("Run a scan to calculate screens over the current stored universe.")
+        return
+
+    if mode == "Company analysis":
+        with st.form(f"company_analysis_{exchange}", border=False):
+            symbol = st.text_input("Ticker symbol", placeholder="For example, INFY")
+            timeframe = st.selectbox("Technical timeframe", ["daily", "weekly", "monthly"])
+            use_dcf = st.checkbox("Include an assumption-based DCF scenario")
+            growth = st.number_input(
+                "Annual FCF growth (decimal)", min_value=-0.5, max_value=1.0,
+                value=0.1, step=0.01,
+            )
+            discount = st.number_input(
+                "Discount rate (decimal)", min_value=0.001, max_value=1.0,
+                value=0.1, step=0.01,
+            )
+            terminal = st.number_input(
+                "Terminal growth rate (decimal)", min_value=-0.05, max_value=0.1,
+                value=0.03, step=0.01,
+            )
+            years = st.number_input(
+                "Projection years", min_value=1, max_value=10, value=5, step=1,
+            )
+            submitted = st.form_submit_button("Analyze company")
+        if submitted and symbol.strip():
+            params: dict[str, Any] = {"exchange": exchange, "timeframe": timeframe}
+            if use_dcf:
+                params.update(
+                    {
+                        "annual_fcf_growth": growth,
+                        "discount_rate": discount,
+                        "terminal_growth_rate": terminal,
+                        "projection_years": years,
+                    }
+                )
+            try:
+                result = get_json(
+                    api_url,
+                    f"/api/companies/{quote(symbol.strip().upper(), safe='')}/analysis",
+                    urlencode(params),
+                )
+            except DashboardAPIError as exc:
+                st.error(str(exc), title="Could not analyze company")
+            else:
+                st.session_state[f"company_analysis_result_{exchange}"] = result
+        result = st.session_state.get(f"company_analysis_result_{exchange}")
+        if result:
+            render_analysis_result(result)
+        elif not submitted:
+            render_empty_data("Enter a listed ticker and submit to calculate the analysis.")
+        return
+
+    if mode == "Sector analysis":
+        try:
+            sectors = get_json(
+                api_url, "/api/sectors", urlencode({"exchange": exchange})
+            )["sectors"]
+        except DashboardAPIError as exc:
+            st.error(str(exc), title="Could not load sectors")
+            return
+        if not sectors:
+            render_empty_data("No sector classifications are stored for this exchange.")
+            return
+        sector = st.selectbox("Sector", [row["sector"] for row in sectors])
+        if st.button("Analyze sector", icon=":material/analytics:"):
+            try:
+                result = get_json(
+                    api_url,
+                    f"/api/sectors/{quote(sector, safe='')}/analysis",
+                    urlencode({"exchange": exchange}),
+                )
+            except DashboardAPIError as exc:
+                st.error(str(exc), title="Could not analyze sector")
+            else:
+                st.session_state[f"sector_analysis_{exchange}"] = result
+        result = st.session_state.get(f"sector_analysis_{exchange}")
+        if result:
+            st.caption(
+                f"{result['company_count']} companies classified in {result['sector']}."
+            )
+            st.dataframe(
+                pd.DataFrame(result["companies"]),
+                hide_index=True,
+                alt=f"Reported financial metrics and risk observations for {sector} companies",
+            )
+            with st.expander("Sector comparison limitations"):
+                st.write(result["limitations"])
+        return
+
+    with st.form(f"company_comparison_{exchange}", border=False):
+        symbols = st.text_input(
+            "Comma-separated tickers (up to 5)", placeholder="INFY,TCS,WIPRO"
+        )
+        submitted = st.form_submit_button("Compare")
+    if submitted and symbols.strip():
+        try:
+            result = get_json(
+                api_url,
+                "/api/compare",
+                urlencode({"exchange": exchange, "symbols": symbols}),
+            )
+        except DashboardAPIError as exc:
+            st.error(str(exc), title="Could not compare companies")
+        else:
+            comparison_rows = []
+            for item in result["comparisons"]:
+                fundamentals = item["analysis"]["fundamentals"]
+                technical = item["analysis"]["technical"]
+                comparison_rows.append(
+                    {
+                        "Symbol": item["company"]["symbol"],
+                        "Company": item["company"]["name"],
+                        "Sector": item["company"]["sector"],
+                        "Fundamental condition": fundamentals["financial_condition"],
+                        "Revenue YoY (%)": fundamentals["metrics"].get("revenue_yoy_pct"),
+                        "Net margin (%)": fundamentals["metrics"].get("net_margin_pct"),
+                        "ROE (%)": fundamentals["metrics"].get("roe_pct"),
+                        "P/E": fundamentals["metrics"].get("pe_ratio"),
+                        "P/B": fundamentals["metrics"].get("pb_ratio"),
+                        "Technical trend": technical.get("trend"),
+                        "Price date": item["provenance"]["price_latest_date"],
+                    }
+                )
+            st.dataframe(
+                pd.DataFrame(comparison_rows),
+                hide_index=True,
+                alt="Side-by-side provider-reported and calculated company metrics",
+            )
+            st.caption(
+                "Comparisons can mix reporting dates and coverage. Review each "
+                "company's source and fiscal periods before interpreting values."
+            )
+
+
+def render_ipo_intelligence(api_url: str) -> None:
+    st.subheader("Indian IPO calendar, GMP, and subscription")
+    st.markdown(
+        "Data by [IPO Guru](https://www.ipoguru.in/). Grey-market premium is "
+        "unofficial and unregulated; it is not an exchange price or a forecast."
+    )
+    try:
+        payload = get_json(api_url, "/api/ipos")
+    except DashboardAPIError as exc:
+        st.error(str(exc), title="Could not load the IPO calendar")
+        return
+    status = payload.get("sync_status") or {}
+    with st.container(horizontal=True):
+        st.metric("Stored IPOs", len(payload["ipos"]), border=True)
+        st.metric("IPO Guru API configured", "Yes" if payload["source_configured"] else "No", border=True)
+        st.metric("Last calendar sync", status.get("checked_at") or "Not synced", border=True)
+    if not payload["source_configured"]:
+        st.info(
+            "Set IPOGURU_API_KEY to collect the IPO calendar and current GMP. "
+            "The API key is optional and is never sent to the browser."
+        )
+    if st.button(
+        "Refresh IPO calendar",
+        icon=":material/sync:",
+        disabled=not payload["source_configured"],
+    ):
+        try:
+            result = post_json(api_url, "/api/ipos/sync", {})
+        except DashboardAPIError as exc:
+            st.error(str(exc), title="Could not refresh the IPO calendar")
+        else:
+            st.success(
+                f"IPO calendar refreshed: {result.get('ipos_saved', 0)} records saved."
+            )
+            payload = get_json(api_url, "/api/ipos")
+
+    ipos = payload["ipos"]
+    if not ipos:
+        render_empty_data("No IPO records have been synced from IPO Guru yet.")
+        return
+    frame = pd.DataFrame(ipos)
+    display_columns = [
+        column
+        for column in (
+            "name", "board", "status", "open_date", "close_date", "listing_date",
+            "price_min", "price_max", "issue_price", "subscription_total",
+            "gmp_price", "gmp_percentage", "gmp_updated_at",
+        )
+        if column in frame.columns
+    ]
+    st.dataframe(
+        frame[display_columns].rename(
+            columns={
+                "name": "Company",
+                "board": "Board",
+                "status": "Status",
+                "open_date": "Opens",
+                "close_date": "Closes",
+                "listing_date": "Listing date",
+                "price_min": "Price min",
+                "price_max": "Price max",
+                "issue_price": "Issue price",
+                "subscription_total": "Subscription (x)",
+                "gmp_price": "GMP",
+                "gmp_percentage": "GMP (%)",
+                "gmp_updated_at": "GMP updated (UTC)",
+            }
+        ),
+        hide_index=True,
+        alt="Provider-sourced Indian IPO issue terms, dates, current GMP, and overall subscription",
+    )
+    labels = {
+        f"{row['name']} ({row['status'] or 'status unavailable'})": row["provider_id"]
+        for row in ipos
+    }
+    slug = st.selectbox("IPO details", list(labels.values()), format_func=lambda value: next(
+        label for label, item_slug in labels.items() if item_slug == value
+    ))
+    selected = next(row for row in ipos if row["provider_id"] == slug)
+    if st.button("Refresh detailed IPO information", key=f"refresh_ipo_details_{slug}"):
+        try:
+            details = post_json(
+                api_url,
+                f"/api/ipos/{quote(slug, safe='')}/details/refresh",
+                {},
+            )
+        except DashboardAPIError as exc:
+            st.error(str(exc), title="Could not refresh detailed IPO information")
+        else:
+            st.session_state[f"ipo_details_{slug}"] = details["data"].get(
+                "ipo_details", details["data"]
+            )
+    saved_details = st.session_state.get(f"ipo_details_{slug}") or selected[
+        "data"
+    ].get("ipo_details")
+    if saved_details:
+        with st.expander("Provider IPO details, financials, risks, and offer documents"):
+            st.json(saved_details)
+    gmp, subscription = st.columns(2)
+    with gmp:
+        st.write(f"Latest GMP: {selected['gmp_price'] if selected['gmp_price'] is not None else 'Unavailable'}")
+        st.write(f"Updated at: {selected['gmp_updated_at'] or 'Unavailable'}")
+        if st.button("Refresh GMP history", key=f"refresh_gmp_{slug}"):
+            try:
+                post_json(
+                    api_url,
+                    f"/api/ipos/{quote(slug, safe='')}/gmp-history/refresh",
+                    {},
+                )
+                get_json.clear()
+            except DashboardAPIError as exc:
+                st.error(str(exc), title="Could not refresh GMP history")
+    with subscription:
+        st.write(
+            "Current total subscription: "
+            f"{selected['subscription_total'] if selected['subscription_total'] is not None else 'Unavailable'}"
+        )
+        if st.button("Refresh category subscription", key=f"refresh_subscription_{slug}"):
+            try:
+                post_json(
+                    api_url,
+                    f"/api/ipos/{quote(slug, safe='')}/subscription/refresh",
+                    {},
+                )
+                get_json.clear()
+            except DashboardAPIError as exc:
+                st.error(str(exc), title="Could not refresh category subscription")
+        if st.button("Refresh subscription history (Pro)", key=f"refresh_subscription_history_{slug}"):
+            try:
+                post_json(
+                    api_url,
+                    f"/api/ipos/{quote(slug, safe='')}/subscription-history/refresh",
+                    {},
+                )
+                get_json.clear()
+            except DashboardAPIError as exc:
+                st.error(str(exc), title="Could not refresh subscription history")
+    try:
+        gmp_history = get_json(
+            api_url, f"/api/ipos/{quote(slug, safe='')}/gmp-history"
+        )["history"]
+        subscription_history = get_json(
+            api_url, f"/api/ipos/{quote(slug, safe='')}/subscription-history"
+        )["history"]
+    except DashboardAPIError as exc:
+        st.error(str(exc), title="Could not load IPO metric history")
+    else:
+        if gmp_history:
+            st.subheader("Stored GMP history")
+            st.dataframe(
+                pd.DataFrame(gmp_history),
+                hide_index=True,
+                alt=f"Stored source-timestamped grey-market premium history for {selected['name']}",
+            )
+        if subscription_history:
+            st.subheader("Stored subscription snapshots")
+            st.dataframe(
+                pd.DataFrame(subscription_history),
+                hide_index=True,
+                alt=f"Stored category subscription snapshots for {selected['name']}",
+            )
+    for limitation in payload["limitations"]:
+        st.caption(limitation)
+
+
 def render_data_status(api_url: str, status: dict[str, Any]) -> None:
     st.subheader("Data source and update status")
     st.write(f"Provider: {status['provider']}")
     st.write(f"Provider configured: {'Yes' if status['provider_configured'] else 'No'}")
+    benchmarks = status["configured_benchmarks"]
+    st.write(
+        "Index benchmark symbols: "
+        + (
+            ", ".join(f"{exchange}={ticker}" for exchange, ticker in benchmarks.items())
+            if benchmarks
+            else "Not configured"
+        )
+    )
     st.write(f"Automatic updates enabled: {'Yes' if status['auto_update_enabled'] else 'No'}")
     st.write(f"Exchanges: {', '.join(status['configured_exchanges'])}")
     usage = status["daily_api_credit_usage"]
     st.write(
         "Provider API call credits used today: "
         f"{usage['api_call_credits']} / {usage['daily_budget'] or 'not used'}"
+    )
+    ipo_usage = status["ipo_daily_request_usage"]
+    st.write(f"IPO provider: {status['ipo_provider']}")
+    st.write(
+        "IPO provider configured: "
+        f"{'Yes' if status['ipo_provider_configured'] else 'No'}"
+    )
+    st.write(
+        "IPO API requests used today: "
+        f"{ipo_usage['api_call_credits']} / {ipo_usage['daily_budget'] or 'not used'}"
     )
     for limitation in status["source_limitations"]:
         st.caption(limitation)
@@ -633,6 +1204,8 @@ section = st.segmented_control(
         "Market overview",
         "Companies",
         "Company details",
+        "Stock & IPO analysis",
+        "IPO intelligence",
         "News and announcements",
         "Data status",
     ],
@@ -647,6 +1220,10 @@ elif section == "Companies":
     render_companies(api_url, exchange)
 elif section == "Company details":
     render_company_details(api_url, exchange)
+elif section == "Stock & IPO analysis":
+    render_stock_analysis(api_url, exchange)
+elif section == "IPO intelligence":
+    render_ipo_intelligence(api_url)
 elif section == "News and announcements":
     render_news(api_url, exchange)
 else:

@@ -49,6 +49,23 @@ CREATE TABLE IF NOT EXISTS prices (
 );
 CREATE INDEX IF NOT EXISTS idx_prices_date ON prices(exchange, trading_date);
 
+CREATE TABLE IF NOT EXISTS benchmark_prices (
+    exchange TEXT NOT NULL,
+    ticker TEXT NOT NULL,
+    trading_date TEXT NOT NULL,
+    open REAL NOT NULL,
+    high REAL NOT NULL,
+    low REAL NOT NULL,
+    close REAL NOT NULL,
+    adjusted_close REAL,
+    volume INTEGER NOT NULL,
+    source TEXT NOT NULL,
+    fetched_at TEXT NOT NULL,
+    PRIMARY KEY (exchange, ticker, trading_date)
+);
+CREATE INDEX IF NOT EXISTS idx_benchmark_prices_date
+    ON benchmark_prices(exchange, ticker, trading_date);
+
 CREATE TABLE IF NOT EXISTS fundamentals (
     exchange TEXT NOT NULL,
     symbol TEXT NOT NULL,
@@ -101,6 +118,85 @@ CREATE TABLE IF NOT EXISTS announcements (
 CREATE INDEX IF NOT EXISTS idx_announcements_symbol_date
     ON announcements(exchange, symbol, published_at);
 
+CREATE TABLE IF NOT EXISTS earnings_events (
+    exchange TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    report_date TEXT NOT NULL,
+    fiscal_period_end TEXT NOT NULL DEFAULT '',
+    before_after_market TEXT,
+    currency TEXT,
+    actual REAL,
+    estimate REAL,
+    difference REAL,
+    surprise_pct REAL,
+    source TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    fetched_at TEXT NOT NULL,
+    PRIMARY KEY (exchange, symbol, report_date, fiscal_period_end),
+    FOREIGN KEY (exchange, symbol) REFERENCES companies(exchange, symbol)
+        ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_earnings_events_symbol_date
+    ON earnings_events(exchange, symbol, report_date);
+
+CREATE TABLE IF NOT EXISTS ipo_events (
+    source TEXT NOT NULL,
+    provider_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    board TEXT,
+    sector TEXT,
+    industry TEXT,
+    status TEXT,
+    stage TEXT,
+    is_listed INTEGER,
+    symbol TEXT,
+    exchange TEXT,
+    currency TEXT,
+    open_date TEXT,
+    close_date TEXT,
+    allotment_date TEXT,
+    listing_date TEXT,
+    price_min REAL,
+    price_max REAL,
+    issue_price REAL,
+    issue_size REAL,
+    lot_size INTEGER,
+    subscription_total REAL,
+    gmp_price REAL,
+    gmp_percentage REAL,
+    gmp_updated_at TEXT,
+    listing_price REAL,
+    listing_gain_pct REAL,
+    current_price REAL,
+    current_gain_pct REAL,
+    web_url TEXT,
+    data_json TEXT NOT NULL,
+    fetched_at TEXT NOT NULL,
+    PRIMARY KEY (source, provider_id)
+);
+CREATE INDEX IF NOT EXISTS idx_ipo_events_dates
+    ON ipo_events(source, open_date, listing_date);
+CREATE INDEX IF NOT EXISTS idx_ipo_events_status
+    ON ipo_events(source, status);
+
+CREATE TABLE IF NOT EXISTS ipo_metric_history (
+    source TEXT NOT NULL,
+    provider_id TEXT NOT NULL,
+    metric_type TEXT NOT NULL,
+    observed_at TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT '',
+    metric_value REAL,
+    data_json TEXT NOT NULL,
+    fetched_at TEXT NOT NULL,
+    PRIMARY KEY (
+        source, provider_id, metric_type, observed_at, category
+    ),
+    FOREIGN KEY (source, provider_id) REFERENCES ipo_events(source, provider_id)
+        ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_ipo_metric_history_date
+    ON ipo_metric_history(source, provider_id, metric_type, observed_at);
+
 CREATE TABLE IF NOT EXISTS sync_runs (
     run_id INTEGER PRIMARY KEY AUTOINCREMENT,
     exchange TEXT NOT NULL,
@@ -133,6 +229,15 @@ CREATE TABLE IF NOT EXISTS refresh_state (
     PRIMARY KEY (exchange, symbol, dataset),
     FOREIGN KEY (exchange, symbol) REFERENCES companies(exchange, symbol)
         ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS global_refresh_state (
+    source TEXT NOT NULL,
+    dataset TEXT NOT NULL,
+    checked_at TEXT NOT NULL,
+    status TEXT NOT NULL,
+    error TEXT,
+    PRIMARY KEY (source, dataset)
 );
 """
 
@@ -346,6 +451,112 @@ class Database:
                 )
         return len(normalized), rejected
 
+    def upsert_benchmark_prices(
+        self, exchange: str, ticker: str, rows: list[dict[str, Any]],
+        source: str = DATA_SOURCE,
+    ) -> tuple[int, int]:
+        normalized = []
+        rejected = 0
+        for row in rows:
+            trading_date = _valid_date(row.get("date"))
+            opening = _required_number(row.get("open"))
+            high = _required_number(row.get("high"))
+            low = _required_number(row.get("low"))
+            close = _required_number(row.get("close"))
+            adjusted_close = _required_number(row.get("adjusted_close"))
+            volume = _number(row.get("volume"))
+            if (
+                trading_date is None
+                or None in (opening, high, low, close, volume)
+                or volume < 0
+                or not volume.is_integer()
+                or low > min(opening, close)
+                or high < max(opening, close)
+                or high < low
+            ):
+                rejected += 1
+                continue
+            normalized.append(
+                (
+                    exchange.upper(),
+                    ticker.upper(),
+                    trading_date,
+                    opening,
+                    high,
+                    low,
+                    close,
+                    adjusted_close,
+                    int(volume),
+                    source,
+                    utc_now(),
+                )
+            )
+        if normalized:
+            with self.connect() as connection:
+                connection.executemany(
+                    """
+                    INSERT INTO benchmark_prices (
+                        exchange, ticker, trading_date, open, high, low, close,
+                        adjusted_close, volume, source, fetched_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(exchange, ticker, trading_date) DO UPDATE SET
+                        open = excluded.open,
+                        high = excluded.high,
+                        low = excluded.low,
+                        close = excluded.close,
+                        adjusted_close = excluded.adjusted_close,
+                        volume = excluded.volume,
+                        source = excluded.source,
+                        fetched_at = excluded.fetched_at
+                    """,
+                    normalized,
+                )
+        return len(normalized), rejected
+
+    def get_market_benchmark(self, exchange: str) -> dict[str, Any] | None:
+        with self.connect() as connection:
+            benchmark = connection.execute(
+                """
+                SELECT ticker, MAX(fetched_at) AS fetched_at
+                FROM benchmark_prices
+                WHERE exchange = ?
+                GROUP BY ticker
+                ORDER BY fetched_at DESC
+                LIMIT 1
+                """,
+                (exchange.upper(),),
+            ).fetchone()
+            if benchmark is None:
+                return None
+            rows = connection.execute(
+                """
+                SELECT trading_date, open, high, low, close, adjusted_close,
+                       volume, source, fetched_at
+                FROM benchmark_prices
+                WHERE exchange = ? AND ticker = ?
+                ORDER BY trading_date DESC
+                LIMIT 5000
+                """,
+                (exchange.upper(), benchmark["ticker"]),
+            ).fetchall()
+        return {
+            "ticker": benchmark["ticker"],
+            "fetched_at": benchmark["fetched_at"],
+            "prices": [dict(row) for row in reversed(rows)],
+        }
+
+    def latest_benchmark_date(self, exchange: str, ticker: str) -> str | None:
+        with self.connect() as connection:
+            row = connection.execute(
+                """
+                SELECT MAX(trading_date) AS latest_date
+                FROM benchmark_prices
+                WHERE exchange = ? AND ticker = ?
+                """,
+                (exchange.upper(), ticker.upper()),
+            ).fetchone()
+        return row["latest_date"]
+
     def upsert_fundamentals(
         self, exchange: str, symbol: str, row: dict[str, Any],
         source: str = DATA_SOURCE,
@@ -493,6 +704,353 @@ class Database:
                     normalized,
                 )
         return len(normalized)
+
+    def upsert_earnings_events(
+        self, exchange: str, symbol: str, rows: list[dict[str, Any]],
+        source: str = DATA_SOURCE,
+    ) -> int:
+        normalized = []
+        for row in rows:
+            report_date = _valid_date(row.get("report_date"))
+            if report_date is None:
+                continue
+            normalized.append(
+                (
+                    exchange.upper(),
+                    symbol.upper(),
+                    report_date,
+                    _valid_date(row.get("date")) or "",
+                    row.get("before_after_market"),
+                    row.get("currency"),
+                    _number(row.get("actual")),
+                    _number(row.get("estimate")),
+                    _number(row.get("difference")),
+                    _number(row.get("percent")),
+                    source,
+                    json.dumps(row, ensure_ascii=True, separators=(",", ":")),
+                    utc_now(),
+                )
+            )
+        if normalized:
+            with self.connect() as connection:
+                connection.executemany(
+                    """
+                    INSERT INTO earnings_events (
+                        exchange, symbol, report_date, fiscal_period_end,
+                        before_after_market, currency, actual, estimate,
+                        difference, surprise_pct, source, data_json, fetched_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(exchange, symbol, report_date, fiscal_period_end)
+                    DO UPDATE SET
+                        before_after_market = excluded.before_after_market,
+                        currency = excluded.currency,
+                        actual = excluded.actual,
+                        estimate = excluded.estimate,
+                        difference = excluded.difference,
+                        surprise_pct = excluded.surprise_pct,
+                        source = excluded.source,
+                        data_json = excluded.data_json,
+                        fetched_at = excluded.fetched_at
+                    """,
+                    normalized,
+                )
+        return len(normalized)
+
+    def upsert_ipo_events(
+        self, source: str, rows: list[dict[str, Any]]
+    ) -> int:
+        now = utc_now()
+        normalized = []
+
+        def numeric(value: Any) -> float | None:
+            if isinstance(value, str):
+                value = value.replace(",", "").strip().rstrip("%")
+            return _number(value)
+
+        for row in rows:
+            provider_id = str(row.get("slug") or row.get("code") or "").strip()
+            name = str(row.get("display_name") or row.get("name") or "").strip()
+            if not provider_id or not name:
+                continue
+            gmp = row.get("gmp") if isinstance(row.get("gmp"), dict) else {}
+            normalized.append(
+                (
+                    source,
+                    provider_id,
+                    name,
+                    row.get("type") or row.get("deal_type"),
+                    row.get("sector"),
+                    row.get("industry"),
+                    row.get("status") or row.get("deal_type"),
+                    row.get("stage"),
+                    int(row["is_listed"]) if isinstance(row.get("is_listed"), bool) else None,
+                    row.get("symbol") or row.get("nse_symbol"),
+                    row.get("exchange"),
+                    row.get("currency"),
+                    _valid_date(row.get("open_date")),
+                    _valid_date(row.get("close_date")),
+                    _valid_date(row.get("allotment_date")),
+                    _valid_date(row.get("listing_date") or row.get("start_date")),
+                    numeric(row.get("price_min") or row.get("price_from")),
+                    numeric(row.get("price_max") or row.get("price_to")),
+                    numeric(row.get("issue_price") or row.get("offer_price")),
+                    numeric(row.get("issue_size")),
+                    int(row["lot_size"]) if str(row.get("lot_size", "")).isdigit() else None,
+                    numeric(row.get("subscription_total")),
+                    numeric(gmp.get("price_value") or gmp.get("price")),
+                    numeric(gmp.get("percentage")),
+                    gmp.get("updated_at"),
+                    numeric(row.get("listing_price")),
+                    numeric(row.get("listing_gain_percent")),
+                    numeric(row.get("cmp")),
+                    numeric(row.get("current_gain_percent")),
+                    row.get("web_url"),
+                    json.dumps(row, ensure_ascii=True, separators=(",", ":")),
+                    now,
+                )
+            )
+        if not normalized:
+            return 0
+        with self.connect() as connection:
+            connection.executemany(
+                """
+                INSERT INTO ipo_events (
+                    source, provider_id, name, board, sector, industry, status,
+                    stage, is_listed, symbol, exchange, currency, open_date,
+                    close_date, allotment_date, listing_date, price_min, price_max,
+                    issue_price, issue_size, lot_size, subscription_total,
+                    gmp_price, gmp_percentage, gmp_updated_at, listing_price,
+                    listing_gain_pct, current_price, current_gain_pct, web_url,
+                    data_json, fetched_at
+                ) VALUES (
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                )
+                ON CONFLICT(source, provider_id) DO UPDATE SET
+                    name = excluded.name,
+                    board = excluded.board,
+                    sector = excluded.sector,
+                    industry = excluded.industry,
+                    status = excluded.status,
+                    stage = excluded.stage,
+                    is_listed = excluded.is_listed,
+                    symbol = excluded.symbol,
+                    exchange = excluded.exchange,
+                    currency = excluded.currency,
+                    open_date = excluded.open_date,
+                    close_date = excluded.close_date,
+                    allotment_date = excluded.allotment_date,
+                    listing_date = excluded.listing_date,
+                    price_min = excluded.price_min,
+                    price_max = excluded.price_max,
+                    issue_price = excluded.issue_price,
+                    issue_size = excluded.issue_size,
+                    lot_size = excluded.lot_size,
+                    subscription_total = excluded.subscription_total,
+                    gmp_price = excluded.gmp_price,
+                    gmp_percentage = excluded.gmp_percentage,
+                    gmp_updated_at = excluded.gmp_updated_at,
+                    listing_price = excluded.listing_price,
+                    listing_gain_pct = excluded.listing_gain_pct,
+                    current_price = excluded.current_price,
+                    current_gain_pct = excluded.current_gain_pct,
+                    web_url = excluded.web_url,
+                    data_json = excluded.data_json,
+                    fetched_at = excluded.fetched_at
+                """,
+                normalized,
+            )
+            metric_rows = []
+            for row in rows:
+                provider_id = str(row.get("slug") or row.get("code") or "").strip()
+                if not provider_id:
+                    continue
+                gmp = row.get("gmp") if isinstance(row.get("gmp"), dict) else {}
+                if gmp.get("price_value") is not None or gmp.get("price") is not None:
+                    metric_rows.append(
+                        (
+                            source,
+                            provider_id,
+                            "gmp",
+                            str(gmp.get("updated_at") or now),
+                            "",
+                            numeric(gmp.get("price_value") or gmp.get("price")),
+                            json.dumps(gmp, ensure_ascii=True, separators=(",", ":")),
+                            now,
+                        )
+                    )
+                if row.get("subscription_total") is not None:
+                    metric_rows.append(
+                        (
+                            source,
+                            provider_id,
+                            "subscription",
+                            now,
+                            "TOTAL",
+                            numeric(row.get("subscription_total")),
+                            json.dumps(
+                                {
+                                    "value": row.get("subscription_total"),
+                                    "timestamp_basis": "provider_fetch_time",
+                                },
+                                ensure_ascii=True,
+                                separators=(",", ":"),
+                            ),
+                            now,
+                        )
+                    )
+            if metric_rows:
+                connection.executemany(
+                    """
+                    INSERT INTO ipo_metric_history (
+                        source, provider_id, metric_type, observed_at, category,
+                        metric_value, data_json, fetched_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(
+                        source, provider_id, metric_type, observed_at, category
+                    ) DO UPDATE SET
+                        metric_value = excluded.metric_value,
+                        data_json = excluded.data_json,
+                        fetched_at = excluded.fetched_at
+                    """,
+                    metric_rows,
+                )
+        return len(normalized)
+
+    def upsert_ipo_metric_history(
+        self, source: str, provider_id: str, metric_type: str,
+        rows: list[dict[str, Any]],
+    ) -> int:
+        if metric_type not in {"gmp", "subscription"}:
+            raise ValueError("metric_type must be 'gmp' or 'subscription'.")
+        fetched_at = utc_now()
+        normalized = []
+        for row in rows:
+            observed_at = str(row.get("observed_at") or "").strip()
+            category = str(row.get("category") or "")
+            data = row.get("data", {})
+            if not observed_at or not isinstance(data, dict):
+                continue
+            normalized.append(
+                (
+                    source,
+                    provider_id,
+                    metric_type,
+                    observed_at,
+                    category,
+                    _number(row.get("value")),
+                    json.dumps(data, ensure_ascii=True, separators=(",", ":")),
+                    fetched_at,
+                )
+            )
+        if normalized:
+            with self.connect() as connection:
+                connection.executemany(
+                    """
+                    INSERT INTO ipo_metric_history (
+                        source, provider_id, metric_type, observed_at, category,
+                        metric_value, data_json, fetched_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(
+                        source, provider_id, metric_type, observed_at, category
+                    ) DO UPDATE SET
+                        metric_value = excluded.metric_value,
+                        data_json = excluded.data_json,
+                        fetched_at = excluded.fetched_at
+                    """,
+                    normalized,
+                )
+        return len(normalized)
+
+    def get_ipos(
+        self, source: str | None = None, status: str | None = None,
+        search: str = "", limit: int = 500,
+    ) -> list[dict[str, Any]]:
+        clauses = []
+        params: list[Any] = []
+        if source:
+            clauses.append("source = ?")
+            params.append(source)
+        if status:
+            clauses.append("LOWER(status) = LOWER(?)")
+            params.append(status)
+        if search.strip():
+            clauses.append("(name LIKE ? OR provider_id LIKE ?)")
+            match = f"%{search.strip()}%"
+            params.extend((match, match))
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(min(max(limit, 1), 2000))
+        with self.connect() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT * FROM ipo_events {where}
+                ORDER BY COALESCE(open_date, listing_date, fetched_at) DESC,
+                         name COLLATE NOCASE
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
+        results = []
+        for row in rows:
+            item = dict(row)
+            item["data"] = json.loads(item.pop("data_json"))
+            results.append(item)
+        return results
+
+    def get_ipo(self, source: str, provider_id: str) -> dict[str, Any] | None:
+        with self.connect() as connection:
+            row = connection.execute(
+                """
+                SELECT * FROM ipo_events
+                WHERE source = ? AND provider_id = ?
+                """,
+                (source, provider_id),
+            ).fetchone()
+        if row is None:
+            return None
+        item = dict(row)
+        item["data"] = json.loads(item.pop("data_json"))
+        return item
+
+    def get_ipo_metric_history(
+        self, source: str, provider_id: str, metric_type: str, limit: int = 500
+    ) -> list[dict[str, Any]]:
+        with self.connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM ipo_metric_history
+                WHERE source = ? AND provider_id = ? AND metric_type = ?
+                ORDER BY observed_at DESC, category
+                LIMIT ?
+                """,
+                (source, provider_id, metric_type, min(max(limit, 1), 5000)),
+            ).fetchall()
+        results = []
+        for row in rows:
+            item = dict(row)
+            item["data"] = json.loads(item.pop("data_json"))
+            results.append(item)
+        return results
+
+    def get_earnings_events(
+        self, exchange: str, symbol: str, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        with self.connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM earnings_events
+                WHERE exchange = ? AND symbol = ?
+                ORDER BY report_date DESC
+                LIMIT ?
+                """,
+                (exchange.upper(), symbol.upper(), min(max(limit, 1), 1000)),
+            ).fetchall()
+        results = []
+        for row in rows:
+            item = dict(row)
+            item["data"] = json.loads(item.pop("data_json"))
+            results.append(item)
+        return results
 
     def start_sync(self, exchange: str, scope: str) -> int:
         with self.connect() as connection:
@@ -657,6 +1215,150 @@ class Database:
                 (exchange.upper(), exchange.upper()),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def get_analysis_universe_inputs(
+        self, exchange: str, price_limit: int = 260
+    ) -> list[dict[str, Any]]:
+        exchange = exchange.upper()
+        limit = min(max(price_limit, 1), 5000)
+        companies = self.get_market_snapshot(exchange)
+        if not companies:
+            return []
+        with self.connect() as connection:
+            price_rows = connection.execute(
+                """
+                WITH ranked AS (
+                    SELECT p.exchange, p.symbol, p.trading_date, p.open, p.high,
+                           p.low, p.close, p.adjusted_close, p.volume, p.source,
+                           p.fetched_at,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY p.exchange, p.symbol
+                               ORDER BY p.trading_date DESC
+                           ) AS row_number
+                    FROM prices p
+                    JOIN companies c
+                      ON c.exchange = p.exchange AND c.symbol = p.symbol
+                    WHERE p.exchange = ? AND c.active = 1
+                )
+                SELECT * FROM ranked
+                WHERE row_number <= ?
+                ORDER BY symbol, trading_date
+                """,
+                (exchange, limit),
+            ).fetchall()
+            fundamentals_rows = connection.execute(
+                """
+                WITH ranked AS (
+                    SELECT f.*,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY f.exchange, f.symbol
+                               ORDER BY f.as_of_date DESC
+                           ) AS row_number
+                    FROM fundamentals f
+                    JOIN companies c
+                      ON c.exchange = f.exchange AND c.symbol = f.symbol
+                    WHERE f.exchange = ? AND c.active = 1
+                )
+                SELECT * FROM ranked WHERE row_number = 1
+                """,
+                (exchange,),
+            ).fetchall()
+            statement_rows = connection.execute(
+                """
+                SELECT s.*
+                FROM financial_statements s
+                JOIN companies c
+                  ON c.exchange = s.exchange AND c.symbol = s.symbol
+                WHERE s.exchange = ? AND c.active = 1
+                ORDER BY s.symbol, s.period_end DESC, s.statement_type
+                """,
+                (exchange,),
+            ).fetchall()
+
+        inputs: dict[str, dict[str, Any]] = {
+            company["symbol"]: {
+                "company": company,
+                "prices": [],
+                "fundamentals": [],
+                "statements": [],
+            }
+            for company in companies
+        }
+        for row in price_rows:
+            item = dict(row)
+            item.pop("row_number", None)
+            inputs[row["symbol"]]["prices"].append(item)
+        for row in fundamentals_rows:
+            item = dict(row)
+            item.pop("row_number", None)
+            item["data"] = json.loads(item.pop("data_json"))
+            inputs[row["symbol"]]["fundamentals"].append(item)
+        for row in statement_rows:
+            item = dict(row)
+            item["data"] = json.loads(item.pop("data_json"))
+            inputs[row["symbol"]]["statements"].append(item)
+        return list(inputs.values())
+
+    def get_sector_fundamental_inputs(
+        self, exchange: str, sector: str
+    ) -> list[dict[str, Any]]:
+        with self.connect() as connection:
+            company_rows = connection.execute(
+                """
+                SELECT exchange, symbol, name, sector, industry
+                FROM companies
+                WHERE exchange = ? AND sector = ? AND active = 1
+                ORDER BY name COLLATE NOCASE
+                """,
+                (exchange.upper(), sector),
+            ).fetchall()
+            fundamental_rows = connection.execute(
+                """
+                WITH ranked AS (
+                    SELECT f.*,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY f.exchange, f.symbol
+                               ORDER BY f.as_of_date DESC
+                           ) AS row_number
+                    FROM fundamentals f
+                    JOIN companies c
+                      ON c.exchange = f.exchange AND c.symbol = f.symbol
+                    WHERE f.exchange = ? AND c.sector = ? AND c.active = 1
+                )
+                SELECT * FROM ranked WHERE row_number = 1
+                """,
+                (exchange.upper(), sector),
+            ).fetchall()
+            statement_rows = connection.execute(
+                """
+                SELECT s.*
+                FROM financial_statements s
+                JOIN companies c
+                  ON c.exchange = s.exchange AND c.symbol = s.symbol
+                WHERE s.exchange = ? AND c.sector = ? AND c.active = 1
+                ORDER BY s.symbol, s.period_end DESC
+                """,
+                (exchange.upper(), sector),
+            ).fetchall()
+
+        inputs: dict[str, dict[str, Any]] = {
+            row["symbol"]: {
+                "company": dict(row),
+                "fundamentals": [],
+                "statements": [],
+            }
+            for row in company_rows
+        }
+        for row in fundamental_rows:
+            item = dict(row)
+            item.pop("row_number", None)
+            item["data"] = json.loads(item.pop("data_json"))
+            inputs[row["symbol"]]["fundamentals"].append(item)
+        for row in statement_rows:
+            item = dict(row)
+            item["data"] = json.loads(item.pop("data_json"))
+            inputs[row["symbol"]]["statements"].append(item)
+        return list(inputs.values())
 
     def get_prices(
         self, exchange: str, symbol: str, limit: int = 500
@@ -911,6 +1613,57 @@ class Database:
                 """,
                 (exchange.upper(), symbol.upper(), dataset, utc_now(), status, error),
             )
+
+    def global_dataset_due(
+        self, source: str, dataset: str, interval_days: int
+    ) -> bool:
+        with self.connect() as connection:
+            row = connection.execute(
+                """
+                SELECT checked_at FROM global_refresh_state
+                WHERE source = ? AND dataset = ?
+                """,
+                (source, dataset),
+            ).fetchone()
+        if row is None:
+            return True
+        try:
+            checked_date = date.fromisoformat(str(row["checked_at"])[:10])
+        except ValueError:
+            return True
+        return (date.today() - checked_date).days >= interval_days
+
+    def mark_global_dataset_checked(
+        self, source: str, dataset: str, status: str = "completed",
+        error: str | None = None,
+    ) -> None:
+        with self.connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO global_refresh_state (
+                    source, dataset, checked_at, status, error
+                ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(source, dataset) DO UPDATE SET
+                    checked_at = excluded.checked_at,
+                    status = excluded.status,
+                    error = excluded.error
+                """,
+                (source, dataset, utc_now(), status, error),
+            )
+
+    def get_global_dataset_status(
+        self, source: str, dataset: str
+    ) -> dict[str, Any] | None:
+        with self.connect() as connection:
+            row = connection.execute(
+                """
+                SELECT source, dataset, checked_at, status, error
+                FROM global_refresh_state
+                WHERE source = ? AND dataset = ?
+                """,
+                (source, dataset),
+            ).fetchone()
+        return dict(row) if row is not None else None
 
     def latest_price_date(self, exchange: str, symbol: str) -> str | None:
         with self.connect() as connection:

@@ -11,7 +11,7 @@ def market_risk(rows, today):
     window = rows[-253:]
     if len(window) < 61:
         return {"reason": "Collect at least 61 daily prices to measure downside."}
-    basis = "adjusted_close" if window[0].get("adjusted_close") is not None else "close"
+    basis = "adjusted_close" if all(r.get("adjusted_close") is not None for r in window) else "close"
     try:
         days = [date.fromisoformat(r["trading_date"]) for r in window]
         prices = [float(r[basis]) for r in window]

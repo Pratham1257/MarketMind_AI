@@ -68,10 +68,8 @@ def parse_report(raw, exchange, day, records):
     return result
 
 
-def refresh(db, exchange, local=False):
-    folder = db.path.parent
-    records = directory(exchange, lambda name: (folder/name).read_bytes() if local
-                        else download(DIRECTORIES[name]))
+def refresh(db, exchange):
+    records = directory(exchange, lambda name: download(DIRECTORIES[name]))
     companies = [dict(symbol=s, name=n, currency="INR", country="India", security_type="Equity")
                  for s, n in records.values()]
     if len(companies) < db.count_companies(exchange) * 0.9:
@@ -84,12 +82,13 @@ def refresh(db, exchange, local=False):
             "SELECT trading_date FROM prices WHERE exchange=? AND source=? GROUP BY trading_date HAVING count(*)>500",
             (exchange, source))}
     saved = 0
+    missing = []
     for offset in range(22):
         day = today - timedelta(days=offset)
         if day.weekday() > 4 or str(day) in known:
             continue
         try:
-            raw = (folder/f"{exchange}-{day}.bhav").read_bytes() if local else download(report_url(exchange, day))
+            raw = download(report_url(exchange, day))
             rows = parse_report(raw, exchange, day, records)
             if len(rows) < 500:
                 raise ValueError("Incomplete daily file")
@@ -98,8 +97,9 @@ def refresh(db, exchange, local=False):
             if rejected:
                 logging.warning("%s %s rejected %d rows", exchange, day, rejected)
         except Exception as exc:
+            missing.append(str(day))
             logging.warning("%s %s report unavailable: %s", exchange, day, exc)
-    return dict(listings=len(companies), prices_saved=saved)
+    return dict(listings=len(companies), prices_saved=saved, unavailable_dates=missing)
 
 
 def start_public_updates(app):

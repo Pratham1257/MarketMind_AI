@@ -68,18 +68,28 @@ are excluded from version control.
 - Streamlit for the interactive dashboard.
 - Native Streamlit charts for price and sector charts.
 
-## Local exchange snapshot
+## Automatic Indian equity updates
 
-Use the sidebar to switch between NSE and BSE. The local database includes
-a 20-company sample on each exchange through 17 December 2026. Daily OHLCV
-and adjusted prices came from Yahoo Finance. Sector groupings are assigned
-locally. History lengths vary, especially on BSE. TCS has long histories on
-both exchanges. The snapshot excludes news, financial statements and IPO data.
+Run the API to check both exchanges on startup and hourly while it runs.
+The overview refreshes every five minutes. Use Companies to search by name
+or symbol and Data status to see the latest checks. A one-time refresh is
+available with `python -m marketmind.services.exchange_reports`. Set
+`MARKETMIND_PUBLIC_UPDATES=false` to disable the hourly checks.
 
-To reload the locally saved Yahoo daily chart responses in data/SYMBOL.NS.json
-and data/SYMBOL.BO.json, run `python -m marketmind.import_history`.
-This updates matching dates and company metadata. It does not fetch new prices.
-The data folder is excluded from version control.
+The directory combines NSE main board and SME equity lists with BSE equity
+instruments from Upstox. It excludes rights entitlements and filters out
+non-equity groups. Coverage follows the published files, so suspended,
+unavailable or newly listed instruments may be missing. Counts are listings,
+not unique issuers across exchanges. The database is local and Git-ignored.
+
+NSE and BSE daily bhavcopies supply end-of-day OHLCV by ISIN. The importer
+checks missing weekdays over 22 calendar days and keeps older stored history.
+Holidays and unpublished files can appear under unavailable dates. Companies
+without matched trades stay searchable. Daily movers require a latest-session
+price and compare against the previous available close. Prices are not live.
+Most new listings need more history for forecasting. Sector coverage is partial.
+The optional Yahoo importer is for the legacy local sample only.
+The following EODHD configuration is optional for enrichment.
 
 ## Financial data source
 
@@ -287,7 +297,7 @@ Use a symbol present in your own database. No external ML service or saved
 model is needed. The API refits on demand. Dashboard responses cache for 20 seconds.
 
 The model uses up to 1,250 daily rows and requires 160. It uses adjusted
-closes if the first row has one, otherwise raw closes for the whole window.
+closes if every row has one, otherwise raw closes for the whole window.
 Missing values in the selected series, constant prices and gaps longer than
 10 calendar days block fitting. Sessions mean stored observations. Short gaps
 can still change the effective horizon. Old data triggers a warning.
@@ -322,7 +332,7 @@ The defaults are illustrative screening rules. The API accepts positive
 percentages up to 1,000 for volatility and 100 for drawdown, inclusive.
 
 - The review uses the latest 61 to 253 daily prices. It uses adjusted closes
-  if the first row has one, otherwise raw closes with a warning. It rejects
+  if every row has one, otherwise raw closes with a warning. It rejects
   incomplete series, nonpositive or constant prices, future or unordered
   dates and gaps over ten calendar days.
 - Volatility is the sample standard deviation of daily percentage returns
@@ -423,7 +433,7 @@ temporary live API and SQLite database. Tests do not require paid data keys.
 
 ## Current limitations
 
-- Live exchange listings and the default NSE data path require an EODHD token
+- Optional EODHD listings require an EODHD token
   with suitable endpoint coverage. The shared demo token cannot list exchanges.
 - Exchange and endpoint coverage, real-time delay, history depth, and call
   quota vary by provider plan. The app collects end-of-day data, not a

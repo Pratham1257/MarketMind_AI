@@ -2,9 +2,8 @@
 
 MarketMind AI is a local-first financial data collection, analysis, IPO
 intelligence, and market monitoring application. It contains a SQLite-backed
-data pipeline, a JSON HTTP API, and a Streamlit dashboard. Its analyses are
-descriptive and assumption-driven; it does not produce machine-learning
-predictions, trading signals, or investment recommendations.
+data pipeline, a JSON HTTP API, and a Streamlit dashboard. Part 3 adds experimental stock return forecasts. The application does not
+issue trading signals or investment recommendations.
 
 ## Project structure
 
@@ -24,9 +23,12 @@ MarketMind-AI/
 |   |-- db.py
 |   |-- analytics/
 |   |   |-- __init__.py
+|   |   |-- forecast.py
+|   |   |-- ipo.py
 |   |   |-- fundamentals.py
 |   |   |-- historical.py
 |   |   |-- patterns.py
+|   |   |-- risk.py
 |   |   |-- technical.py
 |   |   `-- valuation.py
 |   |-- providers/
@@ -44,10 +46,12 @@ MarketMind-AI/
     |-- test_api_dashboard.py
     |-- test_data_pipeline.py
     |-- test_eodhd_provider.py
+    |-- test_forecast.py
     |-- test_fundamental_analysis.py
     |-- test_historical_analysis.py
     |-- test_ipo_integration.py
     |-- test_pattern_analysis.py
+    |-- test_risk.py
     |-- test_technical_analysis.py
     `-- test_valuation_analysis.py
 ```
@@ -62,7 +66,20 @@ are excluded from version control.
 - Python standard library for HTTP API, provider requests, scheduling, and
   SQLite access.
 - Streamlit for the interactive dashboard.
-- Apache ECharts through Streamlit for price and sector charts.
+- Native Streamlit charts for price and sector charts.
+
+## Local exchange snapshot
+
+Use the sidebar to switch between NSE and BSE. The local database includes
+a 20-company sample on each exchange through 17 December 2026. Daily OHLCV
+and adjusted prices came from Yahoo Finance. Sector groupings are assigned
+locally. History lengths vary, especially on BSE. TCS has long histories on
+both exchanges. The snapshot excludes news, financial statements and IPO data.
+
+To reload the locally saved Yahoo daily chart responses in data/SYMBOL.NS.json
+and data/SYMBOL.BO.json, run `python -m marketmind.import_history`.
+This updates matching dates and company metadata. It does not fetch new prices.
+The data folder is excluded from version control.
 
 ## Financial data source
 
@@ -77,7 +94,7 @@ The implemented provider is EOD Historical Data (EODHD). It is used for:
 The adapter calls the documented EODHD [exchange-symbol list],
 [end-of-day], [fundamentals], [news], and [earnings calendar] APIs. Its
 coverage and history depend on the specific exchange, endpoint, and account
-plan. The default configured exchange is `NSE`; change
+plan. The default exchanges are `NSE,BSE`; change
 `MARKETMIND_EXCHANGES` to exchange code(s) covered by your account.
 
 **Licensing matters:** an API token alone does not grant every display or
@@ -246,6 +263,91 @@ rejected and counted rather than silently stored.
   are used for sector/market screens; historical membership snapshots are not
   available.
 
+### IPO financial review
+
+Open **IPO intelligence**. Select a stored issuer or use the manual form when
+the calendar is empty. Check the issue price or upper band against the offer
+document. Enter comparable annual figures in INR crore, per-share amounts in
+INR and a peer median multiple. Figures are supplied by the user because
+provider statement tables vary in units and reporting periods. They are
+not persisted. GMP is excluded from valuation.
+
+POST /api/ipos/analyze accepts optional JSON numbers. For example, a synthetic
+request with {"price":120,"eps":6,"peer_pe":16,"prior":100,"revenue":80,
+"profit":8,"debt":60,"equity":30} gives 20x P/E, 25% peer premium, -20%
+revenue growth, 10% margin and 2x debt/equity. Missing or non-positive
+denominators return null. Flags describe arithmetic comparisons only.
+
+## Part 3 - Machine learning and predictive analytics
+
+Open **ML forecasts**, enter a stored exchange symbol and choose 1 or 5
+sessions. The equivalent request is
+`GET /api/companies/RELIANCE/forecast?exchange=NSE&horizon=5`.
+Use a symbol present in your own database. No external ML service or saved
+model is needed. The API refits on demand. Dashboard responses cache for 20 seconds.
+
+The model uses up to 1,250 daily rows and requires 160. It uses adjusted
+closes if the first row has one, otherwise raw closes for the whole window.
+Missing values in the selected series, constant prices and gaps longer than
+10 calendar days block fitting. Sessions mean stored observations. Short gaps
+can still change the effective horizon. Old data triggers a warning.
+
+The target is 100 times (future close / current close - 1). Inputs are trailing
+1, 5 and 20 session returns, population standard deviations of daily returns
+over 5 and 20 sessions, and the preceding calendar day's article count from
+up to 500 stored announcements. Publication dates use the stored date prefix.
+Missing coverage is indistinguishable from zero reports. This feature measures
+activity, not sentiment or causal impact.
+
+At each origin, ridge regression (fixed penalty 10, unpenalized intercept)
+standardizes inputs using only training rows with known target outcomes.
+Contributions sum with the training mean to the estimated return. The last
+up to 40 non-overlapping historical forecasts use expanding training windows
+with at least 80 labeled examples. Download the CSV to check dates and errors.
+MAE and RMSE are in percentage points. Compare MAE with always predicting zero.
+Direction match compares signs, with zero a separate outcome. Results are
+retrospective and may change with revisions or limited news coverage.
+They do not establish live performance. No IPO listing forecast is fitted.
+
+Run `python -m unittest discover -s tests -v` for all checks or
+`python -m unittest discover -s tests -p test_forecast.py -v` for model tests.
+
+## Part 4 - Decision support and risk assessment
+
+Open **Risk review**, enter a stored stock symbol, adjust the thresholds and
+select **Review risk**. Download the JSON report to inspect the evidence.
+The API equivalent is
+`GET /api/companies/RELIANCE/risk?exchange=NSE&volatility=30&drawdown=20`.
+The defaults are illustrative screening rules. The API accepts positive
+percentages up to 1,000 for volatility and 100 for drawdown, inclusive.
+
+- The review uses the latest 61 to 253 daily prices. It uses adjusted closes
+  if the first row has one, otherwise raw closes with a warning. It rejects
+  incomplete series, nonpositive or constant prices, future or unordered
+  dates and gaps over ten calendar days.
+- Volatility is the sample standard deviation of daily percentage returns
+  times the square root of 252. The chart tracks changes from the running
+  peak. Decline metrics display positive loss magnitudes. The worst 5% mean
+  averages the lowest daily returns, rounding the sample count up.
+- Either metric meeting its threshold triggers review. Part 2 adds earnings,
+  leverage and operating cash flow checks. The review uses the latest quarter
+  with revenue, falling back to annual statements. It flags gaps for reports
+  older than 180 days quarterly or 550 days annually. Observed flags remain
+  visible even with incomplete evidence. No threshold triggered does not
+  imply safety.
+- The five-session Part 3 model appears in this review only with prices at
+  most five days old, matching price bases, at least 20 walk-forward periods
+  and lower mean absolute error than the zero-return baseline. Historical
+  error provides context for the estimate. It cannot establish confidence
+  or cancel a risk flag. The separate ML forecasts page remains experimental.
+- **IPO intelligence** uses the existing prospectus form. POST
+  `/api/ipos/analyze` also returns a review with unavailable ratios and
+  follow-up checks. These are rules over user inputs, without a listing model.
+
+Run `python -m unittest discover -s tests -v` for all tests. The focused
+command is `python -m unittest discover -s tests -p test_risk.py -v`.
+API and dashboard tests use temporary SQLite data and local HTTP requests.
+
 ## Backend API
 
 The local JSON API exposes:
@@ -358,8 +460,7 @@ temporary live API and SQLite database. Tests do not require paid data keys.
   supplies the required fields. Intraday bars/VWAP, formal exchange filings,
   and complete issuer event histories are unavailable unless separately
   licensed and provided.
-- No machine-learning models, trading signals, execution, or Part 3 analysis
-  are implemented.
+- Forecasts are experimental. No trading or execution features are included.
 
 [exchange-symbol list]: https://eodhd.com/financial-apis/exchanges-api-list-of-tickers-and-trading-hours
 [end-of-day]: https://eodhd.com/financial-apis/api-for-historical-data-and-volumes
@@ -367,3 +468,4 @@ temporary live API and SQLite database. Tests do not require paid data keys.
 [news]: https://eodhd.com/financial-apis/stock-market-financial-news-api
 [earnings calendar]: https://eodhd.com/financial-apis/calendar-upcoming-earnings-ipos-and-splits
 [current terms]: https://eodhd.com/financial-apis/terms-conditions
+

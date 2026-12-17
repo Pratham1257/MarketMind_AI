@@ -1,22 +1,34 @@
 from __future__ import annotations
 
+
 import json
+
 import os
+
 from typing import Any
+
 from urllib.error import HTTPError, URLError
+
 from urllib.parse import quote, urlencode
+
 from urllib.request import Request, urlopen
 
+
 import pandas as pd
+
 import streamlit as st
 
+
 from marketmind.config import Settings
+
+from marketmind.analytics.ipo import FIELDS
 
 
 st.set_page_config(
     page_title="MarketMind AI",
     page_icon=":material/monitoring:",
     layout="wide",
+
 )
 
 
@@ -30,6 +42,7 @@ def _api_url() -> str:
 
 
 @st.cache_data(ttl=20, max_entries=100, show_spinner=False)
+
 def get_json(api_url: str, path: str, query_string: str = "") -> dict[str, Any]:
     url = f"{api_url}{path}"
     if query_string:
@@ -96,6 +109,7 @@ def render_empty_data(message: str) -> None:
     st.info(message, icon=":material/info:")
 
 
+@st.fragment(run_every="5m")
 def render_market_overview(api_url: str, exchange: str) -> None:
     try:
         overview = get_json(
@@ -104,38 +118,23 @@ def render_market_overview(api_url: str, exchange: str) -> None:
             urlencode({"exchange": exchange}),
         )
     except DashboardAPIError as exc:
-        st.error(str(exc), title="Could not load market overview")
+        st.error(f"Could not load market overview: {exc}")
         return
 
+    sources = ", ".join(overview.get("price_sources", [])) or "No price source"
+    st.subheader(f"{exchange} market overview")
+    st.caption(f"{sources} · Saved daily prices through {overview['latest_price_date'] or '—'} · {overview.get('latest_session_count', 0):,} listings priced in this session")
     with st.container(horizontal=True):
-        st.metric("Supported companies", f"{overview['company_count']:,}", border=True)
-        st.metric(
-            "Companies with stored prices",
-            f"{overview['companies_with_prices']:,}",
-            border=True,
-        )
-        st.metric(
-            "Companies with sector classification",
-            f"{overview['companies_with_sector']:,}",
-            border=True,
-        )
-        st.metric(
-            "Companies with daily change",
-            f"{overview['companies_with_daily_change']:,}",
-            border=True,
-        )
-
-    st.caption(
-        f"Latest stored market date: {overview['latest_price_date'] or 'not available'}. "
-        f"{overview['movement_method']}"
-    )
-
+        st.metric("Tracked companies", f"{overview['company_count']:,}", border=True)
+        st.metric("With prices", f"{overview['companies_with_prices']:,}", border=True)
+        st.metric("Advances", overview["advances"], border=True)
+        st.metric("Declines", overview["declines"], border=True)
     left, right = st.columns(2)
     with left.container(border=True):
         st.subheader("Largest daily advances")
         gainers = pd.DataFrame(overview["gainers"])
         if gainers.empty:
-            render_empty_data("No two-session price history has been collected yet.")
+            render_empty_data("No advancing stocks with two stored sessions.")
         else:
             visible = gainers[
                 ["symbol", "name", "latest_date", "latest_close", "change_pct"]
@@ -151,14 +150,13 @@ def render_market_overview(api_url: str, exchange: str) -> None:
             st.dataframe(
                 visible,
                 hide_index=True,
-                alt="Companies with the largest observed close-to-close advances",
             )
 
     with right.container(border=True):
         st.subheader("Largest daily declines")
         decliners = pd.DataFrame(overview["decliners"])
         if decliners.empty:
-            render_empty_data("No two-session price history has been collected yet.")
+            render_empty_data("No declining stocks with two stored sessions.")
         else:
             visible = decliners[
                 ["symbol", "name", "latest_date", "latest_close", "change_pct"]
@@ -174,7 +172,6 @@ def render_market_overview(api_url: str, exchange: str) -> None:
             st.dataframe(
                 visible,
                 hide_index=True,
-                alt="Companies with the largest observed close-to-close declines",
             )
 
     sectors = pd.DataFrame(overview["sector_movement"])
@@ -191,28 +188,7 @@ def render_market_overview(api_url: str, exchange: str) -> None:
                     "equal_weighted_mean_daily_change_pct": "Mean daily change (%)",
                 }
             )
-            st.echarts_chart(
-                {
-                    "dataset": {"source": chart_data},
-                    "tooltip": {"trigger": "axis", "valueFormatter": "%.2f%%"},
-                    "xAxis": {"type": "category"},
-                    "yAxis": {
-                        "type": "value",
-                        "name": "Equal-weighted daily change (%)",
-                    },
-                    "series": [
-                        {
-                            "type": "bar",
-                            "encode": {
-                                "x": "Sector",
-                                "y": "Mean daily change (%)",
-                            },
-                        }
-                    ],
-                },
-                height=320,
-                alt="Equal-weighted average daily price change for each classified sector",
-            )
+            st.bar_chart(chart_data, x="Sector", y="Mean daily change (%)", height=320)
             st.caption(
                 "Sector moves are simple equal-weighted summaries of available "
                 "company changes, not official sector index returns."
@@ -225,7 +201,7 @@ def render_companies(api_url: str, exchange: str) -> None:
             api_url, "/api/sectors", urlencode({"exchange": exchange})
         )
     except DashboardAPIError as exc:
-        st.error(str(exc), title="Could not load sectors")
+        st.error(f"Could not load sectors: {exc}")
         return
     with st.form("company_filters", border=False):
         left, right, third, fourth = st.columns(
@@ -274,7 +250,7 @@ def render_companies(api_url: str, exchange: str) -> None:
             api_url, "/api/companies", urlencode(params)
         )
     except DashboardAPIError as exc:
-        st.error(str(exc), title="Could not load company list")
+        st.error(f"Could not load company list: {exc}")
         return
 
     companies = result["companies"]
@@ -313,7 +289,6 @@ def render_companies(api_url: str, exchange: str) -> None:
     st.dataframe(
         visible,
         hide_index=True,
-        alt=f"Supported {exchange} listings with available classification and latest stored prices",
     )
     total = result["total_count"]
     st.caption(
@@ -338,7 +313,7 @@ def render_company_details(api_url: str, exchange: str) -> None:
             urlencode({"exchange": exchange, "search": search, "limit": 250}),
         )["companies"]
     except DashboardAPIError as exc:
-        st.error(str(exc), title="Could not load company list")
+        st.error(f"Could not load company list: {exc}")
         return
     if not companies:
         render_empty_data("Collect the exchange universe before opening a company page.")
@@ -377,7 +352,7 @@ def render_company_details(api_url: str, exchange: str) -> None:
             ),
         )
     except DashboardAPIError as exc:
-        st.error(str(exc), title=f"Could not load {symbol}")
+        st.error(f"Could not load {symbol}: {exc}")
         return
 
     company = details["company"]
@@ -422,24 +397,7 @@ def render_company_details(api_url: str, exchange: str) -> None:
                 columns={"close": "Close", "adjusted_close": "Adjusted close"}
             )
             chart_data = price_frame[["Date", "Close"]]
-            st.echarts_chart(
-                {
-                    "dataset": {"source": chart_data},
-                    "tooltip": {"trigger": "axis", "valueFormatter": "%.2f"},
-                    "xAxis": {"type": "time"},
-                    "yAxis": {"type": "value", "scale": True},
-                    "dataZoom": [{"type": "inside"}, {"type": "slider"}],
-                    "series": [
-                        {
-                            "type": "line",
-                            "encode": {"x": "Date", "y": "Close"},
-                            "showSymbol": False,
-                        }
-                    ],
-                },
-                height=360,
-                alt=f"Daily closing prices for {company['name']} over the stored period",
-            )
+            st.line_chart(chart_data, x="Date", y="Close", height=360)
             st.dataframe(
                 price_frame[
                     [
@@ -453,7 +411,6 @@ def render_company_details(api_url: str, exchange: str) -> None:
                     ]
                 ].sort_values("Date", ascending=False),
                 hide_index=True,
-                alt=f"Daily OHLCV history collected for {company['name']}",
             )
 
     statements = statement_result["statements"]
@@ -475,7 +432,6 @@ def render_company_details(api_url: str, exchange: str) -> None:
         st.dataframe(
             statement_frame,
             hide_index=True,
-            alt=f"Provider-reported annual and quarterly financial statements for {company['name']}",
         )
         st.caption(
             f"Showing {len(statements)} of {statement_result['total_count']} "
@@ -497,7 +453,6 @@ def render_company_details(api_url: str, exchange: str) -> None:
             column_config={
                 "url": st.column_config.LinkColumn("Article"),
             },
-            alt=f"Recent provider-sourced news associated with {company['name']}",
         )
     else:
         render_empty_data("No news items are currently stored for this company.")
@@ -511,7 +466,7 @@ def render_news(api_url: str, exchange: str) -> None:
             urlencode({"exchange": exchange, "limit": 200}),
         )["announcements"]
     except DashboardAPIError as exc:
-        st.error(str(exc), title="Could not load news and announcements")
+        st.error(f"Could not load news and announcements: {exc}")
         return
     if not rows:
         render_empty_data("No company news is stored yet. A provider with news access is required.")
@@ -533,7 +488,6 @@ def render_news(api_url: str, exchange: str) -> None:
         frame,
         hide_index=True,
         column_config={"Article": st.column_config.LinkColumn("Article")},
-        alt="Recent company news and corporate announcements with provider attribution",
     )
     st.caption(
         "Items are shown with their provider timestamps and sources. Their timing "
@@ -575,7 +529,6 @@ def render_analysis_result(result: dict[str, Any]) -> None:
     st.dataframe(
         metric_frame,
         hide_index=True,
-        alt=f"Reported financial ratios and comparable-period growth metrics for {company['name']}",
     )
     if fundamentals["risk_flags"]:
         st.warning("Financial risk observations are descriptive, not a rating.")
@@ -597,28 +550,7 @@ def render_analysis_result(result: dict[str, Any]) -> None:
             "sma200": "SMA 200",
         }
         chart_frame = technical_frame[["Date", *columns]].rename(columns=columns)
-        chart_series = [
-            {
-                "type": "line",
-                "name": label,
-                "encode": {"x": "Date", "y": label},
-                "showSymbol": False,
-            }
-            for label in columns.values()
-        ]
-        st.echarts_chart(
-            {
-                "dataset": {"source": chart_frame},
-                "tooltip": {"trigger": "axis"},
-                "legend": {"type": "scroll"},
-                "xAxis": {"type": "time"},
-                "yAxis": {"type": "value", "scale": True},
-                "dataZoom": [{"type": "inside"}, {"type": "slider"}],
-                "series": chart_series,
-            },
-            height=360,
-            alt=f"Historical adjusted close with moving averages for {company['name']}",
-        )
+        st.line_chart(chart_frame, x="Date", height=360)
         latest_indicators = technical["indicators"]
         indicator_rows = []
         for key, value in latest_indicators.items():
@@ -630,7 +562,6 @@ def render_analysis_result(result: dict[str, Any]) -> None:
         st.dataframe(
             indicator_frame,
             hide_index=True,
-            alt=f"Latest technical indicator values for {company['name']}",
         )
     else:
         render_empty_data("Technical indicators are unavailable without valid stored OHLCV.")
@@ -653,7 +584,6 @@ def render_analysis_result(result: dict[str, Any]) -> None:
         st.dataframe(
             returns_frame,
             hide_index=True,
-            alt=f"Historical total-return windows for {company['name']}",
         )
         st.caption(
             f"Price basis: {history['price_basis']}. Maximum observed drawdown: "
@@ -680,7 +610,6 @@ def render_analysis_result(result: dict[str, Any]) -> None:
         st.dataframe(
             pd.DataFrame(pattern_rows),
             hide_index=True,
-            alt=f"Rule-based candlestick and chart-structure candidates for {company['name']}",
         )
     else:
         render_empty_data("No rule-based pattern candidates were detected in available history.")
@@ -701,7 +630,6 @@ def render_analysis_result(result: dict[str, Any]) -> None:
             ]
         ),
         hide_index=True,
-        alt=f"Descriptive valuation multiple comparisons for {company['name']} and sector peers",
     )
     st.write("DCF scenario")
     st.json(valuation["dcf_scenario"])
@@ -710,7 +638,6 @@ def render_analysis_result(result: dict[str, Any]) -> None:
             st.dataframe(
                 pd.DataFrame(valuation["historical_multiples"]),
                 hide_index=True,
-                alt=f"Provider-stored historical valuation snapshots for {company['name']}",
             )
 
     st.subheader("News and earnings event reactions")
@@ -719,7 +646,6 @@ def render_analysis_result(result: dict[str, Any]) -> None:
         st.dataframe(
             pd.DataFrame(event_rows),
             hide_index=True,
-            alt=f"Descriptive price windows around provider-sourced news and earnings events for {company['name']}",
         )
     else:
         render_empty_data("No event with a matching stored price window is available.")
@@ -761,7 +687,7 @@ def render_stock_analysis(api_url: str, exchange: str) -> None:
                         ),
                     )
                 except DashboardAPIError as exc:
-                    st.error(str(exc), title="Could not run the universe analysis")
+                    st.error(f"Could not run the universe analysis: {exc}")
                 else:
                     st.session_state[f"universe_analysis_{exchange}"] = result
         result = st.session_state.get(f"universe_analysis_{exchange}")
@@ -786,7 +712,6 @@ def render_stock_analysis(api_url: str, exchange: str) -> None:
                 st.dataframe(
                     pd.DataFrame(rows),
                     hide_index=True,
-                    alt=f"{screen.replace('_', ' ').title()} from the {exchange} supported company universe",
                 )
             else:
                 render_empty_data("No matching records with the currently available data.")
@@ -836,7 +761,7 @@ def render_stock_analysis(api_url: str, exchange: str) -> None:
                     urlencode(params),
                 )
             except DashboardAPIError as exc:
-                st.error(str(exc), title="Could not analyze company")
+                st.error(f"Could not analyze company: {exc}")
             else:
                 st.session_state[f"company_analysis_result_{exchange}"] = result
         result = st.session_state.get(f"company_analysis_result_{exchange}")
@@ -852,7 +777,7 @@ def render_stock_analysis(api_url: str, exchange: str) -> None:
                 api_url, "/api/sectors", urlencode({"exchange": exchange})
             )["sectors"]
         except DashboardAPIError as exc:
-            st.error(str(exc), title="Could not load sectors")
+            st.error(f"Could not load sectors: {exc}")
             return
         if not sectors:
             render_empty_data("No sector classifications are stored for this exchange.")
@@ -866,7 +791,7 @@ def render_stock_analysis(api_url: str, exchange: str) -> None:
                     urlencode({"exchange": exchange}),
                 )
             except DashboardAPIError as exc:
-                st.error(str(exc), title="Could not analyze sector")
+                st.error(f"Could not analyze sector: {exc}")
             else:
                 st.session_state[f"sector_analysis_{exchange}"] = result
         result = st.session_state.get(f"sector_analysis_{exchange}")
@@ -877,7 +802,6 @@ def render_stock_analysis(api_url: str, exchange: str) -> None:
             st.dataframe(
                 pd.DataFrame(result["companies"]),
                 hide_index=True,
-                alt=f"Reported financial metrics and risk observations for {sector} companies",
             )
             with st.expander("Sector comparison limitations"):
                 st.write(result["limitations"])
@@ -896,7 +820,7 @@ def render_stock_analysis(api_url: str, exchange: str) -> None:
                 urlencode({"exchange": exchange, "symbols": symbols}),
             )
         except DashboardAPIError as exc:
-            st.error(str(exc), title="Could not compare companies")
+            st.error(f"Could not compare companies: {exc}")
         else:
             comparison_rows = []
             for item in result["comparisons"]:
@@ -920,12 +844,146 @@ def render_stock_analysis(api_url: str, exchange: str) -> None:
             st.dataframe(
                 pd.DataFrame(comparison_rows),
                 hide_index=True,
-                alt="Side-by-side provider-reported and calculated company metrics",
             )
             st.caption(
                 "Comparisons can mix reporting dates and coverage. Review each "
                 "company's source and fiscal periods before interpreting values."
             )
+
+
+def render_offer(api_url, selected=None):
+    st.subheader("IPO financial health and valuation")
+    st.caption("Use the latest full financial year from the offer document. Leave unknown amounts blank. Inputs are session-only.")
+    slug = selected["provider_id"] if selected else "manual"
+    price = (selected.get("issue_price") or selected.get("price_max")) if selected else None
+    if price:
+        st.caption("Starting price from IPO Guru - " + ("issue price" if selected.get("issue_price") else "upper band") + ". Verify against the offer document.")
+    with st.form(f"offer_{slug}"):
+        columns = st.columns(2)
+        inputs = {}
+        for index, (key, label) in enumerate(FIELDS.items()):
+            inputs[key] = columns[index % 2].number_input(
+                label, value=float(price) if key == "price" and price else None,
+                key=f"offer_{slug}_{key}", format="%.4f")
+        submitted = st.form_submit_button("Calculate IPO metrics")
+    if submitted:
+        try:
+            result = post_json(api_url, "/api/ipos/analyze", inputs)
+        except DashboardAPIError as exc:
+            st.error(str(exc))
+            return
+        st.table([{"Measure": k, "Value": f"{v:,.2f}" if v is not None else "Unavailable"}
+                  for k, v in result["metrics"].items()])
+        for flag in result["flags"]:
+            st.warning(flag)
+        review = result["review"]
+        st.markdown(f"**IPO risk review · {review['status']}**")
+        if review["unavailable_metrics"]:
+            st.caption("Unavailable ratios · " + ", ".join(review["unavailable_metrics"]))
+        for check in review["checks"]:
+            st.write("• " + check)
+        if result["missing"]:
+            st.caption("Missing inputs - " + ", ".join(result["missing"]))
+        st.caption("P/E divides price by EPS. Premium and growth measure percentage change from peer P/E and prior revenue respectively. Margin divides profit by revenue. Ratios require positive denominators. These checks cannot establish investment safety.")
+
+
+def render_risk(api_url, exchange):
+    st.subheader("Stock risk review")
+    st.caption("Choose review thresholds for historical prices. Defaults are illustrative. IPO checks are under IPO intelligence.")
+    with st.form("risk_review"):
+        a, b, c = st.columns(3)
+        symbol = a.text_input("Stock symbol", key="risk_symbol").strip().upper()
+        volatility = b.number_input("Annual volatility (%)", 0.1, 1000.0, 30.0)
+        drawdown = c.number_input("Maximum decline (%)", 0.1, 100.0, 20.0)
+        run = st.form_submit_button("Review risk")
+    if not run:
+        return
+    if not symbol:
+        st.warning("Enter a stock symbol.")
+        return
+    try:
+        data = get_json(api_url, f"/api/companies/{quote(symbol, safe='')}/risk",
+                        urlencode(dict(exchange=exchange, volatility=volatility, drawdown=drawdown)))
+    except DashboardAPIError as exc:
+        st.error(str(exc))
+        return
+    st.subheader(f"{symbol} · {exchange} · {data['status']}")
+    for flag in data["flags"]:
+        st.warning(flag)
+    if data["gaps"]:
+        st.info("**Evidence to verify**\n\n" + "\n".join("- " + gap for gap in data["gaps"]))
+    market = data["market"]
+    if "curve" in market:
+        st.caption(f"{market['sessions']} returns through {market['as_of']} · {market['basis']} · {market['source']}")
+        cols = st.columns(4)
+        for col, (label, key) in zip(cols, [
+            ("Annual volatility", "annual_volatility_pct"),
+            ("Largest decline", "max_drawdown_pct"),
+            ("Below peak now", "current_drawdown_pct"),
+            ("Worst 5% mean return", "worst_5pct_mean_return"),
+        ]):
+            col.metric(label, f"{market[key]:.2f}%")
+        st.area_chart(pd.DataFrame(market["curve"]), x="date", y="drawdown_pct",
+                      y_label="Change from running peak (%)", color="#C55541")
+    if data["financials"]:
+        with st.expander("Reported financial evidence"):
+            st.json(data["financials"])
+    model = data["model"]
+    st.markdown("**Five-session model check**")
+    if model["eligible"]:
+        st.write(f"Experimental return estimate {model['return_pct']:+.2f}%")
+    else:
+        st.write("Estimate withheld. " + model["reason"])
+    st.caption(data["interpretation"])
+    if "periods" in model:
+        st.caption(f"Mean absolute error over {model['periods']} periods · model {model['mae_pp']:.2f} pp · zero-return baseline {model['baseline_mae_pp']:.2f} pp")
+        for warning in model["warnings"]:
+            st.caption(warning)
+    st.caption("These checks cover historical observations. Passing them does not establish investment safety.")
+    st.download_button("Download risk review", json.dumps(data, indent=2),
+                       "risk-review.json", "application/json", on_click="ignore")
+
+
+def render_forecast(api_url, exchange):
+    st.subheader("Return forecast")
+    st.caption("Experimental ridge regression using stored daily prices and news counts. No trading recommendations.")
+    with st.form("forecast"):
+        symbol = st.text_input("Stock symbol", placeholder="Exchange ticker").strip().upper()
+        horizon = st.selectbox("Forecast horizon in sessions", [1, 5])
+        run = st.form_submit_button("Run forecast")
+    if not run:
+        st.info("Choose a listed company with at least 160 stored daily prices.")
+        return
+    if not symbol:
+        st.warning("Enter a stock symbol.")
+        return
+    try:
+        data = get_json(api_url, f"/api/companies/{quote(symbol, safe='')}/forecast",
+                        urlencode({"exchange": exchange, "horizon": horizon}))
+    except DashboardAPIError as exc:
+        st.error(str(exc))
+        return
+    if not data["available"]:
+        st.info(data["reason"])
+        return
+    st.subheader(f"{symbol} · {exchange} · {data['as_of']}")
+    st.caption(f"{data['training_samples']} training examples · {data['basis']} · {horizon} session horizon")
+    for warning in data["warnings"]:
+        st.warning(warning)
+    a, b, c = st.columns(3)
+    a.metric("Estimated return", f"{data['return_pct']:+.2f}%")
+    b.metric("Mean absolute error", f"{data['mae_pp']:.2f} pp")
+    c.metric("Zero-return baseline error", f"{data['baseline_mae_pp']:.2f} pp")
+    history = pd.DataFrame(data["history"])
+    st.subheader("Walk-forward results")
+    st.caption(f"{len(history)} non-overlapping periods · Direction matched {data['direction_match_pct']:.1f}% · Root mean square error {data['rmse_pp']:.2f} percentage points")
+    st.line_chart(history, x="end", y=["forecast", "actual"], y_label="Return (%)")
+    with st.expander("How the estimate was calculated"):
+        st.write(f"Training mean {data['training_mean_pct']:+.3f}% plus the contributions below.")
+        st.dataframe(pd.DataFrame(data["contributions_pp"].items(), columns=["Input", "Percentage points"]), hide_index=True)
+        st.caption("News counts use publication dates. Missing coverage looks like zero reports. Contributions are associations. Revised data can change historical results.")
+        st.dataframe(history, hide_index=True)
+    st.download_button("Download evaluation CSV", history.to_csv(index=False), "forecast.csv", "text/csv")
 
 
 def render_ipo_intelligence(api_url: str) -> None:
@@ -937,7 +995,7 @@ def render_ipo_intelligence(api_url: str) -> None:
     try:
         payload = get_json(api_url, "/api/ipos")
     except DashboardAPIError as exc:
-        st.error(str(exc), title="Could not load the IPO calendar")
+        st.error(f"Could not load the IPO calendar: {exc}")
         return
     status = payload.get("sync_status") or {}
     with st.container(horizontal=True):
@@ -957,7 +1015,7 @@ def render_ipo_intelligence(api_url: str) -> None:
         try:
             result = post_json(api_url, "/api/ipos/sync", {})
         except DashboardAPIError as exc:
-            st.error(str(exc), title="Could not refresh the IPO calendar")
+            st.error(f"Could not refresh the IPO calendar: {exc}")
         else:
             st.success(
                 f"IPO calendar refreshed: {result.get('ipos_saved', 0)} records saved."
@@ -967,6 +1025,7 @@ def render_ipo_intelligence(api_url: str) -> None:
     ipos = payload["ipos"]
     if not ipos:
         render_empty_data("No IPO records have been synced from IPO Guru yet.")
+        render_offer(api_url)
         return
     frame = pd.DataFrame(ipos)
     display_columns = [
@@ -997,7 +1056,6 @@ def render_ipo_intelligence(api_url: str) -> None:
             }
         ),
         hide_index=True,
-        alt="Provider-sourced Indian IPO issue terms, dates, current GMP, and overall subscription",
     )
     labels = {
         f"{row['name']} ({row['status'] or 'status unavailable'})": row["provider_id"]
@@ -1015,7 +1073,7 @@ def render_ipo_intelligence(api_url: str) -> None:
                 {},
             )
         except DashboardAPIError as exc:
-            st.error(str(exc), title="Could not refresh detailed IPO information")
+            st.error(f"Could not refresh detailed IPO information: {exc}")
         else:
             st.session_state[f"ipo_details_{slug}"] = details["data"].get(
                 "ipo_details", details["data"]
@@ -1026,6 +1084,7 @@ def render_ipo_intelligence(api_url: str) -> None:
     if saved_details:
         with st.expander("Provider IPO details, financials, risks, and offer documents"):
             st.json(saved_details)
+    render_offer(api_url, selected)
     gmp, subscription = st.columns(2)
     with gmp:
         st.write(f"Latest GMP: {selected['gmp_price'] if selected['gmp_price'] is not None else 'Unavailable'}")
@@ -1039,7 +1098,7 @@ def render_ipo_intelligence(api_url: str) -> None:
                 )
                 get_json.clear()
             except DashboardAPIError as exc:
-                st.error(str(exc), title="Could not refresh GMP history")
+                st.error(f"Could not refresh GMP history: {exc}")
     with subscription:
         st.write(
             "Current total subscription: "
@@ -1054,7 +1113,7 @@ def render_ipo_intelligence(api_url: str) -> None:
                 )
                 get_json.clear()
             except DashboardAPIError as exc:
-                st.error(str(exc), title="Could not refresh category subscription")
+                st.error(f"Could not refresh category subscription: {exc}")
         if st.button("Refresh subscription history (Pro)", key=f"refresh_subscription_history_{slug}"):
             try:
                 post_json(
@@ -1064,7 +1123,7 @@ def render_ipo_intelligence(api_url: str) -> None:
                 )
                 get_json.clear()
             except DashboardAPIError as exc:
-                st.error(str(exc), title="Could not refresh subscription history")
+                st.error(f"Could not refresh subscription history: {exc}")
     try:
         gmp_history = get_json(
             api_url, f"/api/ipos/{quote(slug, safe='')}/gmp-history"
@@ -1073,21 +1132,19 @@ def render_ipo_intelligence(api_url: str) -> None:
             api_url, f"/api/ipos/{quote(slug, safe='')}/subscription-history"
         )["history"]
     except DashboardAPIError as exc:
-        st.error(str(exc), title="Could not load IPO metric history")
+        st.error(f"Could not load IPO metric history: {exc}")
     else:
         if gmp_history:
             st.subheader("Stored GMP history")
             st.dataframe(
                 pd.DataFrame(gmp_history),
                 hide_index=True,
-                alt=f"Stored source-timestamped grey-market premium history for {selected['name']}",
             )
         if subscription_history:
             st.subheader("Stored subscription snapshots")
             st.dataframe(
                 pd.DataFrame(subscription_history),
                 hide_index=True,
-                alt=f"Stored category subscription snapshots for {selected['name']}",
             )
     for limitation in payload["limitations"]:
         st.caption(limitation)
@@ -1127,15 +1184,17 @@ def render_data_status(api_url: str, status: dict[str, Any]) -> None:
         st.caption(limitation)
     if not status["provider_configured"]:
         st.warning(
-            "Add your EODHD API token to the project .env file. Data collection "
-            "will remain disabled until a token is configured.",
-            title="Financial data provider not configured",
+            "EODHD enrichment is disabled. Public exchange files "
+            "can update without a provider token.",
         )
+    if status.get("exchange_reports"):
+        st.subheader("Exchange report checks")
+        st.json(status["exchange_reports"])
     st.subheader("Recent sync runs")
     try:
         runs = get_json(api_url, "/api/sync-runs", urlencode({"limit": 30}))["runs"]
     except DashboardAPIError as exc:
-        st.error(str(exc), title="Could not load sync history")
+        st.error(f"Could not load sync history: {exc}")
         return
     if runs:
         run_frame = pd.DataFrame(runs)
@@ -1155,35 +1214,45 @@ def render_data_status(api_url: str, status: dict[str, Any]) -> None:
                 ]
             ],
             hide_index=True,
-            alt="Recent provider data synchronization runs and their outcomes",
         )
     else:
         render_empty_data("No data synchronization has run yet.")
 
 
 api_url = _api_url()
-st.title("MarketMind AI", icon=":material/monitoring:")
-st.caption("Financial data infrastructure and market monitoring")
+
+st.title("MarketMind AI")
+
+st.caption("Indian equities · Market monitoring and research")
+
 
 try:
     status = get_json(api_url, "/api/status")
     exchanges = status["configured_exchanges"]
+
 except DashboardAPIError as exc:
     st.error(
         f"{exc} Start the backend with `python -m marketmind.api`.",
-        title="Backend unavailable",
     )
     st.stop()
 
+
 with st.sidebar:
     st.subheader("Market")
-    exchange = st.selectbox("Exchange", exchanges)
-    if not status["provider_configured"]:
-        st.warning(
-            "No licensed financial data token is configured. Live collection is disabled."
-        )
-    if st.button(
-        "Sync exchange data",
+    exchange = st.radio("Exchange", exchanges, horizontal=True)
+    if status.get("public_updates"):
+        st.caption("Daily exchange reports · Checked hourly while the API runs")
+        report = status["exchange_reports"].get(exchange, {})
+        if report.get("error"):
+            st.warning(report["error"])
+        elif report.get("checked"):
+            st.caption("Last check " + report["checked"])
+        else:
+            st.caption("Checking exchange files…")
+    elif not status["provider_configured"]:
+        st.caption("Using saved prices. Automatic checks are disabled.")
+    if status["provider_configured"] and st.button(
+        "Sync EODHD data",
         icon=":material/sync:",
         disabled=not status["provider_configured"],
     ):
@@ -1196,7 +1265,8 @@ with st.sidebar:
             st.session_state.sync_job_id = task["job_id"]
             st.success("Data synchronization started.")
         except DashboardAPIError as exc:
-            st.error(str(exc), title="Could not start synchronization")
+            st.error(f"Could not start synchronization: {exc}")
+
 
 section = st.segmented_control(
     "Dashboard section",
@@ -1205,6 +1275,8 @@ section = st.segmented_control(
         "Companies",
         "Company details",
         "Stock & IPO analysis",
+        "ML forecasts",
+        "Risk review",
         "IPO intelligence",
         "News and announcements",
         "Data status",
@@ -1212,29 +1284,45 @@ section = st.segmented_control(
     default="Market overview",
     required=True,
     key="dashboard_section",
+
 )
+
 
 if section == "Market overview":
     render_market_overview(api_url, exchange)
+
 elif section == "Companies":
     render_companies(api_url, exchange)
+
 elif section == "Company details":
     render_company_details(api_url, exchange)
+
 elif section == "Stock & IPO analysis":
     render_stock_analysis(api_url, exchange)
+
+elif section == "Risk review":
+    render_risk(api_url, exchange)
+
+elif section == "ML forecasts":
+    render_forecast(api_url, exchange)
+
 elif section == "IPO intelligence":
     render_ipo_intelligence(api_url)
+
 elif section == "News and announcements":
     render_news(api_url, exchange)
+
 else:
     render_data_status(api_url, status)
 
+
 task_state = st.session_state.get("sync_job_id")
+
 if task_state:
     try:
         task = get_json(api_url, "/api/sync/current")["task"]
     except DashboardAPIError as exc:
-        st.error(str(exc), title="Could not check synchronization status")
+        st.error(f"Could not check synchronization status: {exc}")
     else:
         if task and task["job_id"] == task_state:
             if task["status"] in {"queued", "running"}:

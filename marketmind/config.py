@@ -36,6 +36,7 @@ class Settings:
     daily_api_credit_budget: int
     ipoguru_api_key: str | None = None
     ipoguru_daily_request_budget: int = 10
+    public_updates: bool = False
     benchmark_symbols: tuple[tuple[str, str], ...] = ()
 
     @classmethod
@@ -46,7 +47,7 @@ class Settings:
         database_path = raw_path if raw_path.is_absolute() else project_root / raw_path
         exchanges = tuple(
             item.strip().upper()
-            for item in os.getenv("MARKETMIND_EXCHANGES", "NSE").split(",")
+            for item in os.getenv("MARKETMIND_EXCHANGES", "NSE,BSE").split(",")
             if item.strip()
         )
         benchmarks = []
@@ -83,9 +84,10 @@ class Settings:
             project_root=project_root,
             database_path=database_path,
             eodhd_api_token=token,
-            exchanges=exchanges or ("NSE",),
+            exchanges=exchanges or ("NSE", "BSE"),
             api_host=os.getenv("MARKETMIND_API_HOST", "127.0.0.1"),
             api_port=int(os.getenv("MARKETMIND_API_PORT", "8000")),
+            public_updates=os.getenv("MARKETMIND_PUBLIC_UPDATES", raw_auto_update or "true").lower() in {"1", "true", "yes", "on"},
             auto_update=auto_update and (token is not None or ipo_key is not None),
             update_interval_hours=max(
                 1, int(os.getenv("MARKETMIND_UPDATE_INTERVAL_HOURS", "24"))

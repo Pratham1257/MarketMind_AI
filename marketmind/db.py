@@ -332,7 +332,8 @@ class Database:
                     )
 
     def upsert_companies(
-        self, exchange: str, rows: list[dict[str, Any]], source: str = DATA_SOURCE
+        self, exchange: str, rows: list[dict[str, Any]], source: str = DATA_SOURCE,
+        *, full_listing: bool = True,
     ) -> int:
         now = utc_now()
         normalized: list[tuple[Any, ...]] = []
@@ -361,10 +362,11 @@ class Database:
             return 0
 
         with self.connect() as connection:
-            connection.execute(
-                "UPDATE companies SET active = 0 WHERE exchange = ?",
-                (exchange.upper(),),
-            )
+            if full_listing:
+                connection.execute(
+                    "UPDATE companies SET active = 0 WHERE exchange = ?",
+                    (exchange.upper(),),
+                )
             connection.executemany(
                 """
                 INSERT INTO companies (
@@ -389,7 +391,7 @@ class Database:
         return len(normalized)
 
     def upsert_prices(
-        self, exchange: str, symbol: str, rows: list[dict[str, Any]],
+        self, exchange: str, symbol: str | None, rows: list[dict[str, Any]],
         source: str = DATA_SOURCE,
     ) -> tuple[int, int]:
         normalized: list[tuple[Any, ...]] = []
@@ -416,7 +418,7 @@ class Database:
             normalized.append(
                 (
                     exchange.upper(),
-                    symbol.upper(),
+                    (symbol or row['symbol']).upper(),
                     trading_date,
                     open_price,
                     high,
@@ -442,7 +444,7 @@ class Database:
                         high = excluded.high,
                         low = excluded.low,
                         close = excluded.close,
-                        adjusted_close = excluded.adjusted_close,
+                        adjusted_close = COALESCE(excluded.adjusted_close, prices.adjusted_close),
                         volume = excluded.volume,
                         source = excluded.source,
                         fetched_at = excluded.fetched_at
@@ -1187,7 +1189,7 @@ class Database:
             rows = connection.execute(
                 """
                 WITH ranked_prices AS (
-                    SELECT exchange, symbol, trading_date, close, volume,
+                    SELECT exchange, symbol, trading_date, close, volume, source,
                         ROW_NUMBER() OVER (
                             PARTITION BY exchange, symbol
                             ORDER BY trading_date DESC
@@ -1196,7 +1198,7 @@ class Database:
                 )
                 SELECT c.exchange, c.symbol, c.name, c.currency, c.sector,
                        c.industry, latest.trading_date AS latest_date,
-                       latest.close AS latest_close, latest.volume AS latest_volume,
+                       latest.close AS latest_close, latest.volume AS latest_volume, latest.source AS price_source,
                        previous.close AS previous_close,
                        CASE WHEN previous.close > 0
                             THEN ((latest.close - previous.close)

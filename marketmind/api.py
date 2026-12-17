@@ -13,6 +13,9 @@ from urllib.parse import parse_qs, unquote, urlparse
 from marketmind.config import Settings
 from marketmind.db import DATA_SOURCE, Database
 from marketmind.providers.base import ProviderError, ProviderHTTPError
+from marketmind.analytics.risk import ipo_review, stock_review
+from marketmind.analytics.forecast import predict
+from marketmind.analytics.ipo import analyze_ipo
 from marketmind.providers.ipoguru import IPOGuruProvider
 from marketmind.services.ingestion import (
     AutomaticUpdater,
@@ -21,6 +24,7 @@ from marketmind.services.ingestion import (
 )
 from marketmind.services.analysis import AnalysisService
 from marketmind.services.ipos import IPO_SOURCE, IPOSyncService
+from marketmind.services.exchange_reports import start_public_updates
 from marketmind.services.monitoring import MarketMonitor
 
 
@@ -84,6 +88,7 @@ class SyncTaskManager:
 class MarketMindApplication:
     def __init__(self, settings: Settings):
         self.settings = settings
+        self.public_status = {}
         self.database = Database(settings.database_path)
         self.database.initialize()
         self.provider = build_provider(self.database, settings)
@@ -123,7 +128,9 @@ class MarketMindApplication:
             "ipo_sync_status": self.database.get_global_dataset_status(
                 IPO_SOURCE, "calendar"
             ),
-            "auto_update_enabled": self.settings.auto_update,
+            "auto_update_enabled": self.settings.auto_update or self.settings.public_updates,
+            "public_updates": self.settings.public_updates,
+            "exchange_reports": self.public_status.copy(),
             "update_interval_hours": self.settings.update_interval_hours,
             "max_symbols_per_cycle": self.settings.max_symbols_per_cycle,
             "configured_exchanges": list(self.settings.exchanges),
@@ -295,9 +302,16 @@ class MarketMindApplication:
                     )
             return {"exchange": exchange, "comparisons": comparisons}
         if len(parts) >= 3 and parts[:2] == ["api", "companies"]:
-            symbol = parts[2].upper()
-            if self.database.get_company(exchange, symbol) is None:
+            symbol = unquote(parts[2]).upper()
+            company = self.database.get_company(exchange, symbol)
+            if company is None:
                 raise APIError(404, f"Company {symbol} was not found on {exchange}.")
+            if len(parts) == 4 and parts[3] == "risk":
+                volatility = number("volatility") if "volatility" in query else 30.0
+                drawdown = number("drawdown") if "drawdown" in query else 20.0
+                if not (0 < volatility <= 1000 and 0 < drawdown <= 100):
+                    raise APIError(400, "Use volatility in (0, 1000] and drawdown in (0, 100].")
+                return stock_review(self.database, company, exchange, symbol, volatility, drawdown)
             if len(parts) == 3:
                 return {
                     "company": self.database.get_company(exchange, symbol),
@@ -305,6 +319,15 @@ class MarketMindApplication:
                     "announcements": self.database.get_announcements(
                         exchange, symbol, 100
                     ),
+                }
+            if len(parts) == 4 and parts[3] == "forecast":
+                horizon = one("horizon", "1")
+                if horizon not in ("1", "5"):
+                    raise APIError(400, "Horizon must be 1 or 5 sessions.")
+                return {
+                    "symbol": symbol, "exchange": exchange,
+                    **predict(self.database.get_prices(exchange, symbol, 1250), int(horizon),
+                              self.database.get_announcements(exchange, symbol, 500)),
                 }
             if len(parts) == 4 and parts[3] == "prices":
                 return {
@@ -378,6 +401,12 @@ class MarketMindApplication:
     def route_post(self, path: str, body: dict[str, Any], client_ip: str) -> Any:
         if client_ip not in {"127.0.0.1", "::1"}:
             raise APIError(403, "Manual data refresh is restricted to localhost.")
+        if path == "/api/ipos/analyze":
+            try:
+                result = analyze_ipo(body)
+                return {**result, "review": ipo_review(result)}
+            except ValueError as exc:
+                raise APIError(400, str(exc)) from exc
         if path == "/api/ipos/sync":
             if self.ipo_provider is None:
                 raise APIError(
@@ -496,6 +525,8 @@ def main() -> None:
     app = MarketMindApplication(settings)
     server = create_server(app, settings.api_host, settings.api_port)
     app.updater.start()
+    if settings.public_updates:
+        start_public_updates(app)
     LOGGER.info(
         "MarketMind API listening on http://%s:%s (provider configured: %s)",
         settings.api_host,
